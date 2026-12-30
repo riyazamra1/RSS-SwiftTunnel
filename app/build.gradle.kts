@@ -120,6 +120,7 @@ dependencies {
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   implementation(libs.wireguard.tunnel)
+  implementation(libs.vpnprotocols.openvpn)
   coreLibraryDesugaring(libs.desugar.jdk.libs)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)

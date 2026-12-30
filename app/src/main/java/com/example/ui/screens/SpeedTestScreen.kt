@@ -66,10 +66,12 @@ fun SpeedTestScreen(
     onClearHistory: () -> Unit
 ) {
     val speed = uiState.speedTest
-    val routeLabel = if (uiState.connectionState == ConnectionState.CONNECTED && uiState.selectedProfile != null) {
-        "${uiState.selectedProfile!!.name} • WireGuard"
-    } else {
-        "Direct (${uiState.networkTransportLabel})"
+    val routeLabel = when {
+        uiState.connectionState == ConnectionState.CONNECTED && uiState.selectedCountryCode.isNotBlank() ->
+            "${uiState.activeLocationDisplayName} • OpenVPN"
+        uiState.connectionState == ConnectionState.CONNECTED ->
+            "${uiState.selectedProfile?.name ?: "WARP"} • WireGuard"
+        else -> "Direct (${uiState.networkTransportLabel})"
     }
 
     Column(
@@ -87,7 +89,7 @@ fun SpeedTestScreen(
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Live Cloudflare CDN throughput (speed.cloudflare.com)",
+                text = "Live CDN throughput with automatic mirror fallback",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

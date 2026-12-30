@@ -22,8 +22,78 @@ data class WireGuardProfile(
     val presharedKey: String = "",
     val persistentKeepalive: Int = 25,
     val rawConfig: String = "",
-    val lastPingMs: Int? = null
+    val lastPingMs: Int? = null,
+    val countryLabel: String = "",
+    val countryCode: String = ""
 )
+
+/**
+ * Converts a 2-letter ISO country code (e.g. "US", "SG", "JP") to its flag emoji.
+ */
+fun countryCodeToFlag(code: String): String {
+    val clean = code.trim().uppercase()
+    if (clean.length != 2 || !clean.all { it in 'A'..'Z' }) return "🌐"
+    val first = Character.codePointAt(clean, 0) - 'A'.code + 0x1F1E6
+    val second = Character.codePointAt(clean, 1) - 'A'.code + 0x1F1E6
+    return String(Character.toChars(first)) + String(Character.toChars(second))
+}
+
+/**
+ * Best-effort country inference from a user's WireGuard profile name or filename
+ * (e.g. "proton-nl-free" -> "NL" / "Netherlands"). Never fakes server routing.
+ */
+fun detectCountryFromName(name: String): Pair<String, String> {
+    val n = name.lowercase()
+    return when {
+        n.contains("warp") -> "Nearest Edge (Anycast)" to ""
+        n.contains("singapore") || Regex("\\bsg\\b|[-_]sg[-_0-9]|^sg").containsMatchIn(n) -> "Singapore" to "SG"
+        n.contains("united states") || n.contains("usa") || n.contains("new york") || n.contains("dallas") ||
+            Regex("\\bus\\b|[-_]us[-_0-9]|^us").containsMatchIn(n) -> "United States" to "US"
+        n.contains("germany") || n.contains("frankfurt") || Regex("\\bde\\b|[-_]de[-_0-9]|^de").containsMatchIn(n) -> "Germany" to "DE"
+        n.contains("netherlands") || n.contains("amsterdam") || Regex("\\bnl\\b|[-_]nl[-_0-9]|^nl").containsMatchIn(n) -> "Netherlands" to "NL"
+        n.contains("japan") || n.contains("tokyo") || Regex("\\bjp\\b|[-_]jp[-_0-9]|^jp").containsMatchIn(n) -> "Japan" to "JP"
+        n.contains("united kingdom") || n.contains("london") || Regex("\\buk\\b|\\bgb\\b|[-_](uk|gb)[-_0-9]").containsMatchIn(n) -> "United Kingdom" to "GB"
+        n.contains("france") || n.contains("paris") || Regex("\\bfr\\b|[-_]fr[-_0-9]|^fr").containsMatchIn(n) -> "France" to "FR"
+        n.contains("canada") || n.contains("toronto") || Regex("\\bca\\b|[-_]ca[-_0-9]|^ca").containsMatchIn(n) -> "Canada" to "CA"
+        n.contains("poland") || n.contains("warsaw") || Regex("\\bpl\\b|[-_]pl[-_0-9]|^pl").containsMatchIn(n) -> "Poland" to "PL"
+        n.contains("romania") || Regex("\\bro\\b|[-_]ro[-_0-9]|^ro").containsMatchIn(n) -> "Romania" to "RO"
+        n.contains("switzerland") || n.contains("zurich") || Regex("\\bch\\b|[-_]ch[-_0-9]|^ch").containsMatchIn(n) -> "Switzerland" to "CH"
+        n.contains("india") || n.contains("mumbai") || Regex("\\bin\\b|[-_]in[-_0-9]|^in").containsMatchIn(n) -> "India" to "IN"
+        n.contains("australia") || n.contains("sydney") || Regex("\\bau\\b|[-_]au[-_0-9]|^au").containsMatchIn(n) -> "Australia" to "AU"
+        n.contains("uae") || n.contains("dubai") || Regex("\\bae\\b|[-_]ae[-_0-9]|^ae").containsMatchIn(n) -> "UAE" to "AE"
+        else -> "" to ""
+    }
+}
+
+/**
+ * A real public OpenVPN relay server fetched live from VPNGate (https://www.vpngate.net/api/iphone/).
+ */
+data class VpnGateServer(
+    val id: String,
+    val hostName: String,
+    val ip: String,
+    val countryName: String,
+    val countryCode: String,
+    val speedMbps: Double,
+    val pingMs: Int?,
+    val score: Long,
+    val sessions: Int,
+    val ovpnConfig: String
+)
+
+/**
+ * Country entry grouping live servers sorted by highest speed ("Always Max Speed").
+ */
+data class CountryLocationGroup(
+    val countryCode: String,
+    val countryName: String,
+    val servers: List<VpnGateServer>
+) {
+    val fastestServer: VpnGateServer get() = servers.first()
+    val bestSpeedMbps: Double get() = fastestServer.speedMbps
+    val bestPingMs: Int? get() = fastestServer.pingMs
+    val serverCount: Int get() = servers.size
+}
 
 /**
  * Real public anycast probe endpoints used for genuine TCP latency diagnostics.

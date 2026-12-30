@@ -31,12 +31,13 @@ import com.example.ui.rsskit.RssSpacing
 @Composable
 fun AddWireGuardProfileDialog(
     defaultKeyPair: WireGuardKeyPair,
-    onAddFromConf: (String, String) -> Result<*>,
+    onAddFromConf: (String, String, String) -> Result<*>,
     onPickFile: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var mode by remember { mutableStateOf("paste") } // "paste" or "manual"
     var name by remember { mutableStateOf("") }
+    var country by remember { mutableStateOf("") }
     var rawConf by remember { mutableStateOf("") }
     var endpoint by remember { mutableStateOf("") }
     var serverPubKey by remember { mutableStateOf("") }
@@ -91,7 +92,15 @@ fun AddWireGuardProfileDialog(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("Tunnel Name") },
-                    placeholder = { Text("e.g. Home VPS or Frankfurt") },
+                    placeholder = { Text("e.g. Proton NL or Frankfurt VPS") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = country,
+                    onValueChange = { country = it },
+                    label = { Text("Country / Region (optional)") },
+                    placeholder = { Text("e.g. Netherlands, Singapore, US") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -188,7 +197,7 @@ fun AddWireGuardProfileDialog(
                             appendLine("PersistentKeepalive = 25")
                         }
                     }
-                    val res = onAddFromConf(name, confToValidate)
+                    val res = onAddFromConf(name, confToValidate, country)
                     if (res.isSuccess) {
                         onDismiss()
                     } else {

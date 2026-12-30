@@ -76,7 +76,7 @@ sealed class Screen(
     val iconUnselected: ImageVector
 ) {
     data object Connect : Screen("connect", "Connect", Icons.Filled.Shield, Icons.Outlined.Shield)
-    data object Servers : Screen("servers", "Tunnels", Icons.Filled.Public, Icons.Outlined.Public)
+    data object Servers : Screen("servers", "Locations", Icons.Filled.Public, Icons.Outlined.Public)
     data object SpeedTest : Screen("speedtest", "Speed", Icons.Filled.Speed, Icons.Outlined.Speed)
     data object Settings : Screen("settings", "Settings", Icons.Filled.Settings, Icons.Outlined.Settings)
     data object RssKit : Screen("rsskit", "RSS Kit", Icons.Filled.Settings, Icons.Outlined.Settings)
@@ -89,8 +89,12 @@ fun VpnNavGraph(
     buildWireGuardConfig: () -> String,
     onConnectClick: () -> Unit,
     onDisconnectConfirmed: () -> Unit,
+    onCountrySelected: (String) -> Unit,
+    onAutoWarpSelected: () -> Unit,
+    onToggleFavoriteCountry: (String) -> Unit,
+    onRefreshCountries: () -> Unit,
     onProfileSelected: (WireGuardProfile) -> Unit,
-    onAddProfileFromConf: (String, String) -> Result<*>,
+    onAddProfileFromConf: (String, String, String) -> Result<*>,
     onImportConfUri: (Uri) -> Unit,
     onDeleteProfile: (String) -> Unit,
     onToggleFavoriteProfile: (String) -> Unit,
@@ -282,18 +286,13 @@ fun VpnNavGraph(
                     uiState = uiState,
                     onConnectClick = { requestVpnPermissionsAndRun(onConnectClick) },
                     onDisconnectClick = { showDisconnectConfirm = true },
-                    onAddProfileClick = { showAddProfileDialog = true },
-                    onServerClick = {
-                        navController.navigate(Screen.Servers.route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = true
-                            }
-                            launchSingleTop = true
-                            restoreState = true
+                    onQuickSelectCountry = { code ->
+                        requestVpnPermissionsAndRun {
+                            if (code.isBlank()) onAutoWarpSelected() else onCountrySelected(code)
                         }
                     },
-                    onSpeedTestClick = {
-                        navController.navigate(Screen.SpeedTest.route) {
+                    onServerClick = {
+                        navController.navigate(Screen.Servers.route) {
                             popUpTo(navController.graph.findStartDestination().id) {
                                 saveState = true
                             }
@@ -317,6 +316,32 @@ fun VpnNavGraph(
             composable(Screen.Servers.route) {
                 ServerListScreen(
                     uiState = uiState,
+                    onCountrySelected = { code ->
+                        requestVpnPermissionsAndRun {
+                            onCountrySelected(code)
+                            navController.navigate(Screen.Connect.route) {
+                                popUpTo(navController.graph.findStartDestination().id) {
+                                    saveState = true
+                                }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        }
+                    },
+                    onAutoWarpSelected = {
+                        requestVpnPermissionsAndRun {
+                            onAutoWarpSelected()
+                            navController.navigate(Screen.Connect.route) {
+                                popUpTo(navController.graph.findStartDestination().id) {
+                                    saveState = true
+                                }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        }
+                    },
+                    onToggleFavoriteCountry = onToggleFavoriteCountry,
+                    onRefreshCountries = onRefreshCountries,
                     onProfileSelected = { profile ->
                         onProfileSelected(profile)
                         navController.navigate(Screen.Connect.route) {
@@ -397,7 +422,7 @@ fun VpnNavGraph(
 
     if (showDisconnectConfirm) {
         DisconnectConfirmDialog(
-            tunnelName = uiState.selectedProfile?.name ?: "WireGuard Tunnel",
+            tunnelName = uiState.activeLocationDisplayName,
             uptimeLabel = formatDuration(uiState.connectedTimeSeconds),
             dataUsedLabel = formatDataSize(uiState.dataTransferredMb),
             onConfirmDisconnect = onDisconnectConfirmed,

@@ -13,6 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,33 +27,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DataUsage
-import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.LightMode
-import androidx.compose.material.icons.outlined.Public
-import androidx.compose.material.icons.outlined.Router
-import androidx.compose.material.icons.outlined.Timer
-import androidx.compose.material.icons.outlined.VpnKey
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,23 +68,22 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.model.ConnectionState
+import com.example.model.ThemeMode
+import com.example.model.countryCodeToFlag
+import com.example.model.detectCountryFromName
 import com.example.ui.components.SignalBars
 import com.example.ui.components.ThroughputSparkline
-import com.example.ui.components.WorldRouteMapCanvas
 import com.example.ui.rsskit.RssBrandMark
 import com.example.ui.rsskit.RssCard
-import com.example.ui.rsskit.RssIconBadge
 import com.example.ui.rsskit.RssMetricTile
 import com.example.ui.rsskit.RssSectionHeader
 import com.example.ui.rsskit.RssShapes
 import com.example.ui.rsskit.RssSizes
 import com.example.ui.rsskit.RssSpacing
 import com.example.ui.rsskit.RssStatusBadge
-import com.example.ui.rsskit.RssTonalButton
 import com.example.ui.rsskit.RssTone
-import androidx.compose.foundation.isSystemInDarkTheme
-import com.example.model.ThemeMode
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.SwiftTheme
 import com.example.viewmodel.VpnUiState
@@ -100,9 +94,8 @@ fun ConnectionScreen(
     uiState: VpnUiState,
     onConnectClick: () -> Unit,
     onDisconnectClick: () -> Unit,
-    onAddProfileClick: () -> Unit,
+    onQuickSelectCountry: (String) -> Unit,
     onServerClick: () -> Unit,
-    onSpeedTestClick: () -> Unit,
     onRefreshIpClick: () -> Unit,
     onToggleTheme: () -> Unit,
     onShowMessage: (String) -> Unit
@@ -143,6 +136,59 @@ fun ConnectionScreen(
         label = "spinAngle"
     )
 
+    val ipLocationText = buildString {
+        if (uiState.publicCity.isNotBlank()) append(uiState.publicCity)
+        if (uiState.publicCity.isNotBlank() && uiState.publicCountry.isNotBlank()) append(", ")
+        if (uiState.publicCountry.isNotBlank()) append(uiState.publicCountry)
+    }.ifBlank {
+        when {
+            uiState.publicIpAddress == "Offline" -> "No internet connection"
+            uiState.isFetchingIp -> "Detecting exit location..."
+            else -> "Location unavailable"
+        }
+    }
+
+    val activeCountryGroup = uiState.selectedCountryGroup
+    val isCountryMode = uiState.selectedCountryCode.isNotBlank()
+    val inferredProfileCountry = profile?.let {
+        if (it.countryLabel.isNotBlank() || it.countryCode.isNotBlank()) {
+            it.countryLabel to it.countryCode
+        } else {
+            detectCountryFromName(it.name)
+        }
+    }
+    val locationFlag = if (isCountryMode) {
+        countryCodeToFlag(uiState.selectedCountryCode)
+    } else {
+        countryCodeToFlag(inferredProfileCountry?.second.orEmpty())
+    }
+    val locationTitle = uiState.activeLocationDisplayName
+    val locationSubtitle = when {
+        isCountryMode && activeCountryGroup != null ->
+            "Always Max Speed • ${activeCountryGroup.bestSpeedMbps} Mbps (${activeCountryGroup.serverCount} relays)"
+        isCountryMode ->
+            "Country VPN • Always Max Speed"
+        profile == null -> "Auto WARP • Fastest nearest Anycast edge"
+        inferredProfileCountry?.first?.isNotBlank() == true -> {
+            if (inferredProfileCountry.first.contains("Anycast", ignoreCase = true)) {
+                "Auto WARP • Fastest nearest Anycast edge"
+            } else {
+                "${inferredProfileCountry.first} • ${profile.endpoint}"
+            }
+        }
+        else -> "${profile.endpoint} • Tap to switch"
+    }
+
+    val quickCountries = remember(uiState.countryGroups, uiState.favoriteCountryCodes, uiState.selectedCountryCode) {
+        uiState.countryGroups
+            .sortedWith(
+                compareByDescending<com.example.model.CountryLocationGroup> { it.countryCode == uiState.selectedCountryCode }
+                    .thenByDescending { uiState.favoriteCountryCodes.contains(it.countryCode) }
+                    .thenByDescending { it.bestSpeedMbps }
+            )
+            .take(6)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -159,14 +205,14 @@ fun ConnectionScreen(
             .padding(horizontal = RssSpacing.md, vertical = RssSpacing.sm),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // RSS Kit Brand Header
+        // Brand Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                RssBrandMark(isProtected = isConnected, size = 42.dp)
+                RssBrandMark(isProtected = isConnected, size = 40.dp)
                 Spacer(modifier = Modifier.width(RssSpacing.sm))
                 Column {
                     Text(
@@ -175,7 +221,7 @@ fun ConnectionScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "WireGuard GoBackend • ${uiState.networkTransportLabel}",
+                        text = "${if (isCountryMode) "OpenVPN" else "WireGuard"} • ${uiState.networkTransportLabel}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -212,157 +258,145 @@ fun ConnectionScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(RssSpacing.sm))
+        Spacer(modifier = Modifier.height(RssSpacing.md))
 
-        // Real Network & Tunnel Hero Card
-        Card(
-            shape = RssShapes.heroCard,
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(168.dp)
-                .testTag("world_map_card")
+        // Live Exit IP & Country Card
+        RssCard(
+            highlighted = isConnected,
+            contentPadding = PaddingValues(RssSpacing.md),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                WorldRouteMapCanvas(
-                    isConnected = isConnected,
-                    isConnecting = isConnecting,
-                    hasProfile = profile != null,
-                    probeCount = uiState.probeNodes.size,
-                    modifier = Modifier.fillMaxSize()
-                )
-
-                Surface(
-                    shape = RssShapes.tile,
-                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.88f),
-                    border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(RssSpacing.sm)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        shape = RssShapes.tile,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
+                        modifier = Modifier.size(46.dp)
                     ) {
-                        Column {
+                        Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = if (isConnected) "TUNNEL EXIT IP" else "PUBLIC IP (LIVE)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isConnected) SwiftTheme.colors.success else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = uiState.publicIpAddress,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                )
-                                if (uiState.isFetchingIp) {
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(12.dp),
-                                        strokeWidth = 1.5.dp
-                                    )
-                                }
-                            }
-                        }
-                        IconButton(
-                            onClick = {
-                                if (uiState.publicIpAddress.isNotBlank() && uiState.publicIpAddress != "Checking...") {
-                                    clipboard.setText(AnnotatedString(uiState.publicIpAddress))
-                                    onShowMessage("Copied IP ${uiState.publicIpAddress}")
-                                }
-                            },
-                            modifier = Modifier.testTag("copy_ip_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.ContentCopy,
-                                contentDescription = "Copy IP address",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(RssSizes.iconSm)
-                            )
-                        }
-                        IconButton(
-                            onClick = onRefreshIpClick,
-                            modifier = Modifier.testTag("refresh_ip_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = "Refresh public IP",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(RssSizes.iconSm)
+                                text = countryCodeToFlag(uiState.publicCountryCode),
+                                fontSize = 24.sp
                             )
                         }
                     }
-                }
-
-                Surface(
-                    shape = RssShapes.tile,
-                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.88f),
-                    border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(RssSpacing.sm)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SignalBars(pingMs = uiState.pingMs, modifier = Modifier.size(18.dp, 12.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(RssSpacing.sm))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (uiState.pingMs != null) "${uiState.pingMs} ms" else "-- ms",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = JetBrainsMonoFamily,
-                                fontWeight = FontWeight.Bold
-                            )
+                            text = if (isConnected) "TUNNEL EXIT LOCATION" else "CURRENT LOCATION (DIRECT)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isConnected) SwiftTheme.colors.success else MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                    }
-                }
-
-                Surface(
-                    shape = RssShapes.tile,
-                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.88f),
-                    border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(RssSpacing.sm)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Router,
-                            contentDescription = null,
-                            tint = if (isConnected) SwiftTheme.colors.success else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = profile?.endpoint?.take(22) ?: "Auto WARP Edge",
-                            style = MaterialTheme.typography.labelMedium,
+                            text = ipLocationText,
+                            style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                        if (uiState.publicIsp.isNotBlank()) {
+                            Text(
+                                text = uiState.publicIsp,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            if (uiState.publicIpAddress.isNotBlank() && uiState.publicIpAddress != "Checking...") {
+                                clipboard.setText(AnnotatedString(uiState.publicIpAddress))
+                                onShowMessage("Copied IP ${uiState.publicIpAddress}")
+                            }
+                        },
+                        modifier = Modifier.testTag("copy_ip_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ContentCopy,
+                            contentDescription = "Copy IP address",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(RssSizes.iconSm)
+                        )
+                    }
+                    IconButton(
+                        onClick = onRefreshIpClick,
+                        modifier = Modifier.testTag("refresh_ip_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "Refresh public IP and country",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(RssSizes.iconSm)
                         )
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(RssSpacing.sm))
+            HorizontalDivider(thickness = 1.dp, color = SwiftTheme.colors.cardBorder.copy(alpha = 0.7f))
+            Spacer(modifier = Modifier.height(RssSpacing.sm))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = uiState.publicIpAddress,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (uiState.isFetchingIp) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp
+                        )
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SignalBars(pingMs = uiState.pingMs, modifier = Modifier.size(18.dp, 12.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (uiState.pingMs != null) "${uiState.pingMs} ms" else "-- ms",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
 
-        Spacer(modifier = Modifier.height(RssSpacing.sm))
+        Spacer(modifier = Modifier.height(RssSpacing.md))
 
-        // Main Connect Power Shield
+        // Main One-Click Connect Power Shield
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(186.dp)
+            modifier = Modifier.size(196.dp)
         ) {
             if (isConnected || isConnecting) {
                 Box(
                     modifier = Modifier
-                        .size(170.dp)
+                        .size(178.dp)
                         .scale(pulseScale)
                         .clip(CircleShape)
                         .background(accentColor.copy(alpha = 0.14f))
@@ -375,7 +409,7 @@ fun ConnectionScreen(
                 label = "ringProgress"
             )
             val outlineColor = SwiftTheme.colors.cardBorder
-            Canvas(modifier = Modifier.size(162.dp)) {
+            Canvas(modifier = Modifier.size(170.dp)) {
                 val strokeW = 4.dp.toPx()
                 drawCircle(color = outlineColor, style = Stroke(width = strokeW))
                 if (isConnecting) {
@@ -416,7 +450,7 @@ fun ConnectionScreen(
                 ),
                 shadowElevation = if (isConnected) 10.dp else 4.dp,
                 modifier = Modifier
-                    .size(134.dp)
+                    .size(142.dp)
                     .testTag("connect_button")
             ) {
                 Column(
@@ -428,7 +462,7 @@ fun ConnectionScreen(
                         imageVector = if (isConnected) Icons.Filled.Lock else Icons.Filled.PowerSettingsNew,
                         contentDescription = if (isConnected) "Disconnect VPN" else "Connect VPN",
                         tint = accentColor,
-                        modifier = Modifier.size(42.dp)
+                        modifier = Modifier.size(44.dp)
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
@@ -462,7 +496,7 @@ fun ConnectionScreen(
                 )
                 if (state == ConnectionState.CONNECTED) {
                     Text(
-                        text = "Stays connected when app closes • Tap shield to disconnect",
+                        text = "Stays connected when app closes",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -472,7 +506,7 @@ fun ConnectionScreen(
 
         AnimatedVisibility(visible = !uiState.connectionError.isNullOrBlank()) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                Spacer(modifier = Modifier.height(RssSpacing.xs))
+                Spacer(modifier = Modifier.height(RssSpacing.sm))
                 Surface(
                     shape = RssShapes.card,
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
@@ -500,71 +534,9 @@ fun ConnectionScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(RssSpacing.sm))
+        Spacer(modifier = Modifier.height(RssSpacing.md))
 
-        // RSS Kit Quick Action Buttons
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(RssSpacing.xs)
-        ) {
-            RssTonalButton(
-                text = "Tunnels",
-                icon = Icons.Outlined.VpnKey,
-                tone = RssTone.PRIMARY,
-                onClick = onServerClick,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("add_or_tunnels_button")
-            )
-            RssTonalButton(
-                text = "Speed Test",
-                icon = Icons.Filled.Speed,
-                tone = RssTone.NEUTRAL,
-                onClick = onSpeedTestClick,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("quick_speed_test_button")
-            )
-        }
-
-        Spacer(modifier = Modifier.height(RssSpacing.sm))
-
-        // Live Protection Pills
-        LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(RssSpacing.xs)
-        ) {
-            item {
-                val dnsLabel = if (uiState.useProfileDefaults && profile != null) {
-                    "DNS ${profile.dns.substringBefore(',').trim()}"
-                } else {
-                    "DNS ${uiState.activeDnsPrimary}"
-                }
-                RssStatusBadge(
-                    label = dnsLabel,
-                    tone = if (isConnected) RssTone.SUCCESS else RssTone.PRIMARY,
-                    icon = Icons.Outlined.Dns
-                )
-            }
-            item {
-                RssStatusBadge(
-                    label = "Keep-Alive ON",
-                    tone = RssTone.SUCCESS,
-                    icon = Icons.Filled.Shield
-                )
-            }
-            item {
-                RssStatusBadge(
-                    label = if (uiState.useProfileDefaults) "Profile MTU" else "MTU ${uiState.mtuSize}",
-                    tone = RssTone.NEUTRAL,
-                    icon = Icons.Outlined.Public
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(RssSpacing.sm))
-
-        // Selected Tunnel Profile RSS Card
+        // Selected Location / Server Card
         RssCard(
             onClick = onServerClick,
             contentPadding = PaddingValues(horizontal = RssSpacing.md, vertical = 14.dp),
@@ -578,26 +550,32 @@ fun ConnectionScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    RssIconBadge(
-                        icon = Icons.Outlined.VpnKey,
-                        tone = if (isConnected) RssTone.SUCCESS else RssTone.PRIMARY
-                    )
+                    Surface(
+                        shape = RssShapes.tile,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(text = locationFlag, fontSize = 22.sp)
+                        }
+                    }
                     Spacer(modifier = Modifier.width(RssSpacing.sm))
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (profile == null) "DEFAULT AUTO TUNNEL" else "ACTIVE WIREGUARD PROFILE",
+                            text = "SELECTED LOCATION",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = profile?.name ?: "Cloudflare WARP (Auto)",
+                            text = locationTitle,
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = profile?.endpoint ?: "Tap Connect for instant setup • Or manage custom .conf",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            text = locationSubtitle,
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -606,15 +584,70 @@ fun ConnectionScreen(
                 }
                 Icon(
                     imageVector = Icons.Filled.ChevronRight,
-                    contentDescription = "Manage tunnels",
+                    contentDescription = "Change country",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // 1-Tap Quick Country Switcher
+        Spacer(modifier = Modifier.height(RssSpacing.xs))
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("quick_country_row"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            item(key = "quick_auto") {
+                FilterChip(
+                    selected = !isCountryMode,
+                    onClick = { onQuickSelectCountry("") },
+                    label = { Text("⚡ Auto Fast", maxLines = 1) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                )
+            }
+            items(quickCountries, key = { "quick_${it.countryCode}" }) { group ->
+                val flag = countryCodeToFlag(group.countryCode)
+                FilterChip(
+                    selected = uiState.selectedCountryCode == group.countryCode,
+                    onClick = { onQuickSelectCountry(group.countryCode) },
+                    label = {
+                        Text(
+                            text = "$flag ${group.countryName}",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = SwiftTheme.colors.successContainer,
+                        selectedLabelColor = SwiftTheme.colors.success
+                    )
+                )
+            }
+            item(key = "quick_all") {
+                FilterChip(
+                    selected = false,
+                    onClick = onServerClick,
+                    label = {
+                        Text(
+                            text = if (uiState.countryGroups.isNotEmpty()) {
+                                "All (${uiState.countryGroups.size}) →"
+                            } else {
+                                "Countries →"
+                            },
+                            maxLines = 1
+                        )
+                    }
                 )
             }
         }
 
         Spacer(modifier = Modifier.height(RssSpacing.sm))
 
-        // Real Live Throughput Card
+        // Compact Live Throughput Card
         RssCard(modifier = Modifier.fillMaxWidth()) {
             RssSectionHeader(
                 title = "Live Throughput",
@@ -627,105 +660,37 @@ fun ConnectionScreen(
                 isConnected = isConnected || uiState.downloadSpeedMbps > 0.0 || uiState.uploadSpeedMbps > 0.0,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(74.dp)
+                    .height(64.dp)
             )
             Spacer(modifier = Modifier.height(RssSpacing.sm))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(RssSpacing.sm)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(RssSpacing.xs)) {
                 RssMetricTile(
-                    label = "Download",
-                    value = String.format(Locale.US, "%.2f", uiState.downloadSpeedMbps),
+                    label = "Down",
+                    value = String.format(Locale.US, "%.1f", uiState.downloadSpeedMbps),
                     unit = "Mbps",
                     icon = Icons.Outlined.ArrowDownward,
                     tone = RssTone.PRIMARY,
                     modifier = Modifier.weight(1f)
                 )
                 RssMetricTile(
-                    label = "Upload",
-                    value = String.format(Locale.US, "%.2f", uiState.uploadSpeedMbps),
+                    label = "Up",
+                    value = String.format(Locale.US, "%.1f", uiState.uploadSpeedMbps),
                     unit = "Mbps",
                     icon = Icons.Outlined.ArrowUpward,
                     tone = RssTone.NEUTRAL,
                     modifier = Modifier.weight(1f)
                 )
-            }
-            Spacer(modifier = Modifier.height(RssSpacing.xs))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(RssSpacing.sm)) {
                 RssMetricTile(
-                    label = "Tunnel Data",
+                    label = "Data",
                     value = formatDataSize(uiState.dataTransferredMb),
                     icon = Icons.Outlined.DataUsage,
                     tone = RssTone.SUCCESS,
                     modifier = Modifier.weight(1f)
                 )
-                RssMetricTile(
-                    label = "Uptime",
-                    value = formatDuration(uiState.connectedTimeSeconds),
-                    icon = Icons.Outlined.Timer,
-                    tone = RssTone.PRIMARY,
-                    modifier = Modifier.weight(1f)
-                )
             }
         }
 
-        // Recent Sessions
-        AnimatedVisibility(visible = uiState.sessionLogs.isNotEmpty()) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Spacer(modifier = Modifier.height(RssSpacing.sm))
-                RssCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Outlined.History,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(RssSpacing.xs))
-                        Text(
-                            text = "RECENT SESSIONS",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(RssSpacing.xs))
-                    uiState.sessionLogs.take(3).forEachIndexed { index, log ->
-                        if (index > 0) Spacer(modifier = Modifier.height(RssSpacing.xs))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "${log.serverName} • ${log.protocolName}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = log.endedAtLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    text = log.durationLabel,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
-                                )
-                                Text(
-                                    text = formatDataSize(log.dataUsedMb),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(RssSpacing.sm))
+        Spacer(modifier = Modifier.height(RssSpacing.md))
     }
 }
 

@@ -28,6 +28,8 @@ private val Context.vpnDataStore: DataStore<Preferences> by preferencesDataStore
 data class PersistedVpnSettings(
     val profiles: List<WireGuardProfile> = emptyList(),
     val selectedProfileId: String = "",
+    val selectedCountryCode: String = "",
+    val favoriteCountryCodes: Set<String> = emptySet(),
     val protocol: VpnProtocol = VpnProtocol.WIREGUARD,
     val dnsPreset: DnsPreset = DnsPreset.CLOUDFLARE,
     val customDnsIp: String = "",
@@ -54,6 +56,8 @@ class VpnPreferencesRepository(private val context: Context) {
     private object Keys {
         val PROFILES_JSON = stringPreferencesKey("wg_profiles_json")
         val SELECTED_PROFILE_ID = stringPreferencesKey("selected_profile_id")
+        val SELECTED_COUNTRY_CODE = stringPreferencesKey("selected_country_code")
+        val FAVORITE_COUNTRIES = stringSetPreferencesKey("favorite_countries")
         val PROTOCOL = stringPreferencesKey("protocol")
         val DNS_PRESET = stringPreferencesKey("dns_preset")
         val CUSTOM_DNS_IP = stringPreferencesKey("custom_dns_ip")
@@ -88,6 +92,8 @@ class VpnPreferencesRepository(private val context: Context) {
         PersistedVpnSettings(
             profiles = decodeProfiles(prefs[Keys.PROFILES_JSON]),
             selectedProfileId = prefs[Keys.SELECTED_PROFILE_ID] ?: "",
+            selectedCountryCode = prefs[Keys.SELECTED_COUNTRY_CODE] ?: "",
+            favoriteCountryCodes = prefs[Keys.FAVORITE_COUNTRIES] ?: emptySet(),
             protocol = prefs[Keys.PROTOCOL]?.let { name ->
                 VpnProtocol.entries.firstOrNull { it.name == name }
             } ?: VpnProtocol.WIREGUARD,
@@ -133,6 +139,8 @@ class VpnPreferencesRepository(private val context: Context) {
                     put("presharedKey", p.presharedKey)
                     put("persistentKeepalive", p.persistentKeepalive)
                     put("rawConfig", p.rawConfig)
+                    put("countryLabel", p.countryLabel)
+                    put("countryCode", p.countryCode)
                 }
             )
         }
@@ -141,6 +149,14 @@ class VpnPreferencesRepository(private val context: Context) {
 
     suspend fun setSelectedProfileId(id: String) {
         context.vpnDataStore.edit { it[Keys.SELECTED_PROFILE_ID] = id }
+    }
+
+    suspend fun setSelectedCountryCode(code: String) {
+        context.vpnDataStore.edit { it[Keys.SELECTED_COUNTRY_CODE] = code }
+    }
+
+    suspend fun setFavoriteCountries(codes: Set<String>) {
+        context.vpnDataStore.edit { it[Keys.FAVORITE_COUNTRIES] = codes }
     }
 
     suspend fun setProtocol(protocol: VpnProtocol) {
@@ -279,7 +295,9 @@ class VpnPreferencesRepository(private val context: Context) {
                             allowedIps = o.optString("allowedIps", "0.0.0.0/0, ::/0"),
                             presharedKey = o.optString("presharedKey", ""),
                             persistentKeepalive = o.optInt("persistentKeepalive", 25),
-                            rawConfig = o.optString("rawConfig", "")
+                            rawConfig = o.optString("rawConfig", ""),
+                            countryLabel = o.optString("countryLabel", ""),
+                            countryCode = o.optString("countryCode", "")
                         )
                     )
                 }

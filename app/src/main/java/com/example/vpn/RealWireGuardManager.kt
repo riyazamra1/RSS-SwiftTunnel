@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.model.WireGuardKeyPair
 import com.example.model.WireGuardProfile
+import com.example.model.detectCountryFromName
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Statistics
 import com.wireguard.android.backend.Tunnel
@@ -167,7 +168,11 @@ class RealWireGuardManager private constructor(context: Context) {
         /**
          * Parses and validates a raw WireGuard .conf file using the official Config parser.
          */
-        fun parseProfileFromConf(name: String, rawConf: String): Result<WireGuardProfile> {
+        fun parseProfileFromConf(
+            name: String,
+            rawConf: String,
+            countryHint: String = ""
+        ): Result<WireGuardProfile> {
             return runCatching {
                 val cleanConf = rawConf.trim()
                 require(cleanConf.isNotEmpty()) { "Config text is empty" }
@@ -185,6 +190,14 @@ class RealWireGuardManager private constructor(context: Context) {
                     .ifBlank { "0.0.0.0/0, ::/0" }
 
                 val finalName = name.trim().ifBlank { endpoint.substringBefore(':') }
+                val cleanHint = countryHint.trim()
+                val (detectedLabel, detectedCode) = if (cleanHint.isNotEmpty()) {
+                    val match = detectCountryFromName(cleanHint)
+                    if (match.first.isNotEmpty()) match else (cleanHint to "")
+                } else {
+                    detectCountryFromName(finalName)
+                }
+
                 WireGuardProfile(
                     id = UUID.randomUUID().toString(),
                     name = finalName,
@@ -197,7 +210,9 @@ class RealWireGuardManager private constructor(context: Context) {
                     allowedIps = allowedIps,
                     presharedKey = firstPeer.preSharedKey.orElse(null)?.toBase64().orEmpty(),
                     persistentKeepalive = firstPeer.persistentKeepalive.orElse(25),
-                    rawConfig = cleanConf
+                    rawConfig = cleanConf,
+                    countryLabel = detectedLabel,
+                    countryCode = detectedCode
                 )
             }
         }

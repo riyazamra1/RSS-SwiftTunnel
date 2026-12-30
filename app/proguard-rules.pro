@@ -16,6 +16,9 @@
 # debugging stack traces.
 #-keepattributes SourceFile,LineNumberTable
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep OpenVPN3 JNI/SWIG native bridge classes
+-keep class net.openvpn.ovpn3.** { *; }
+-dontwarn net.openvpn.ovpn3.**
+-keep class com.tim.openvpn.** { *; }
+-keep class com.tim.basevpn.** { *; }
+

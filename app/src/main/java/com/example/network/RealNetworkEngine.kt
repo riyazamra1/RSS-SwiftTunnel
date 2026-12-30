@@ -14,6 +14,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okio.BufferedSink
+import org.json.JSONObject
 import java.io.IOException
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -31,6 +32,14 @@ data class RealNetworkSnapshot(
     val isVpnTransportActive: Boolean,
     val dnsServers: List<String>,
     val hasIpv6Address: Boolean
+)
+
+data class PublicIpGeoInfo(
+    val ip: String,
+    val country: String = "",
+    val countryCode: String = "",
+    val city: String = "",
+    val isp: String = ""
 )
 
 data class PingStats(
@@ -120,6 +129,68 @@ object RealNetworkEngine {
         Result.failure(lastError ?: IOException("Unable to reach public IP service"))
     }
 
+    suspend fun fetchPublicIpGeo(): Result<PublicIpGeoInfo> = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("https://ipwho.is/")
+                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            shortTimeoutClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    val success = obj.optBoolean("success", true)
+                    val ip = obj.optString("ip").trim()
+                    if (success && ip.isNotBlank()) {
+                        val conn = obj.optJSONObject("connection")
+                        return@withContext Result.success(
+                            PublicIpGeoInfo(
+                                ip = ip,
+                                country = obj.optString("country").trim(),
+                                countryCode = obj.optString("country_code").trim().uppercase(),
+                                city = obj.optString("city").trim(),
+                                isp = conn?.optString("isp")?.trim().orEmpty()
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall through to secondary geo lookup
+        }
+
+        try {
+            val req = Request.Builder()
+                .url("https://ipapi.co/json/")
+                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            shortTimeoutClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    val ip = obj.optString("ip").trim()
+                    if (ip.isNotBlank()) {
+                        return@withContext Result.success(
+                            PublicIpGeoInfo(
+                                ip = ip,
+                                country = obj.optString("country_name").trim(),
+                                countryCode = obj.optString("country_code").trim().uppercase(),
+                                city = obj.optString("city").trim(),
+                                isp = obj.optString("org").trim()
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall through to plain IP lookup
+        }
+
+        fetchPublicIp().map { ip -> PublicIpGeoInfo(ip = ip) }
+    }
+
     suspend fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 2500): Int? =
         withContext(Dispatchers.IO) {
             val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
@@ -160,14 +231,41 @@ object RealNetworkEngine {
         measureTcpPingMs(host, port, 1800) ?: measureTcpPingMs(host, 443, 1800) ?: measureTcpPingMs(host, 80, 1800)
     }
 
+    private fun Request.Builder.withSpeedTestGetHeaders(referer: String? = null): Request.Builder {
+        this.header(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        )
+            .header("Accept", "*/*")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Encoding", "identity")
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
+        if (!referer.isNullOrBlank()) {
+            this.header("Referer", referer)
+        }
+        return this
+    }
+
+    private fun Request.Builder.withSpeedTestPostHeaders(origin: String, referer: String): Request.Builder =
+        withSpeedTestGetHeaders(referer)
+            .header("Origin", origin)
+
+    private data class DownloadMirror(
+        val label: String,
+        val url: String,
+        val expectedBytes: Long,
+        val referer: String? = null
+    )
+
     suspend fun runCloudflareSpeedTest(
         onProgress: suspend (SpeedProgressUpdate) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            // 1. Real Ping & Jitter (5 probes to Cloudflare edge)
+            // 1. Real Ping & Jitter (5 probes with Cloudflare, 1.1.1.1, and Google generate_204 fallbacks)
             onProgress(
                 SpeedProgressUpdate(
-                    phaseLabel = "Probing Cloudflare edge latency...",
+                    phaseLabel = "Probing edge latency...",
                     liveMbps = 0.0,
                     progress = 0.06f
                 )
@@ -177,24 +275,33 @@ object RealNetworkEngine {
             val totalProbes = 5
             for (i in 1..totalProbes) {
                 if (!currentCoroutineContext().isActive) return@withContext Result.failure(IOException("Cancelled"))
-                try {
-                    val req = Request.Builder()
-                        .url("https://speed.cloudflare.com/__down?bytes=0&t=${System.nanoTime()}")
-                        .header("Cache-Control", "no-cache")
-                        .get()
-                        .build()
-                    val t0 = System.nanoTime()
-                    shortTimeoutClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val rtt = (System.nanoTime() - t0) / 1_000_000.0
-                            rtts.add(rtt)
-                        } else {
-                            failures++
+                val probeUrls = listOf(
+                    "https://connectivitycheck.gstatic.com/generate_204",
+                    "https://1.1.1.1/cdn-cgi/trace",
+                    "https://www.cloudflare.com/cdn-cgi/trace"
+                )
+                var probeOk = false
+                for (url in probeUrls) {
+                    try {
+                        val req = Request.Builder()
+                            .url(url)
+                            .withSpeedTestGetHeaders()
+                            .get()
+                            .build()
+                        val t0 = System.nanoTime()
+                        shortTimeoutClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val rtt = (System.nanoTime() - t0) / 1_000_000.0
+                                rtts.add(rtt)
+                                probeOk = true
+                            }
                         }
+                        if (probeOk) break
+                    } catch (_: Throwable) {
+                        // try next probe URL
                     }
-                } catch (_: Throwable) {
-                    failures++
                 }
+                if (!probeOk) failures++
                 onProgress(
                     SpeedProgressUpdate(
                         phaseLabel = "Probing latency ($i/$totalProbes)...",
@@ -205,7 +312,7 @@ object RealNetworkEngine {
             }
 
             if (rtts.isEmpty()) {
-                return@withContext Result.failure(IOException("No internet connection — cannot reach speed.cloudflare.com"))
+                return@withContext Result.failure(IOException("No internet connection — cannot reach speed test servers"))
             }
 
             val avgPing = rtts.average().roundToInt().coerceAtLeast(1)
@@ -216,131 +323,222 @@ object RealNetworkEngine {
 
             onProgress(
                 SpeedProgressUpdate(
-                    phaseLabel = "Downloading real payload from Cloudflare...",
+                    phaseLabel = "Starting real download test...",
                     liveMbps = 0.0,
                     progress = 0.22f,
                     pingStats = pingStats
                 )
             )
 
-            // 2. Real Download (15 MB stream)
-            val downloadBytesTarget = 15_000_000L
-            val dlReq = Request.Builder()
-                .url("https://speed.cloudflare.com/__down?bytes=$downloadBytesTarget&t=${System.nanoTime()}")
-                .header("Cache-Control", "no-cache")
-                .get()
-                .build()
+            // 2. Real Download — Cloudflare without Origin WAF trigger + fast global 10 Gbps CDN mirrors capped at 8 MB read
+            val targetDownloadBytes = 8_000_000L
+            val mirrors = listOf(
+                DownloadMirror(
+                    label = "Cloudflare",
+                    url = "https://speed.cloudflare.com/__down?bytes=8000000&t=${System.nanoTime()}",
+                    expectedBytes = targetDownloadBytes,
+                    referer = "https://speed.cloudflare.com/"
+                ),
+                DownloadMirror(
+                    label = "CacheFly CDN",
+                    url = "https://cachefly.cachefly.net/10mb.test",
+                    expectedBytes = targetDownloadBytes
+                ),
+                DownloadMirror(
+                    label = "Hetzner EU",
+                    url = "https://fsn1-speed.hetzner.com/100MB.bin",
+                    expectedBytes = targetDownloadBytes
+                ),
+                DownloadMirror(
+                    label = "Hetzner US",
+                    url = "https://ash-speed.hetzner.com/100MB.bin",
+                    expectedBytes = targetDownloadBytes
+                ),
+                DownloadMirror(
+                    label = "OVH CDN",
+                    url = "https://proof.ovh.net/files/10Mb.dat",
+                    expectedBytes = targetDownloadBytes
+                )
+            )
 
             var dlTotalBytes = 0L
-            val dlStartNs = System.nanoTime()
-            var lastEmitNs = dlStartNs
-            val dlSamples = mutableListOf<Double>()
+            var dlElapsedSec = 0.0
+            var usedDownloadServer = ""
+            var lastDownloadError: String? = null
 
-            httpClient.newCall(dlReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IOException("Download failed: HTTP ${resp.code}"))
-                }
-                val stream = resp.body?.byteStream()
-                    ?: return@withContext Result.failure(IOException("Empty download response"))
-                val buf = ByteArray(32 * 1024)
-                while (currentCoroutineContext().isActive) {
-                    val read = stream.read(buf)
-                    if (read == -1) break
-                    dlTotalBytes += read
-                    val now = System.nanoTime()
-                    val elapsedSec = (now - dlStartNs) / 1_000_000_000.0
-                    if (now - lastEmitNs >= 180_000_000L && elapsedSec > 0.08) {
-                        val mbps = ((dlTotalBytes * 8.0) / elapsedSec) / 1_000_000.0
-                        val rounded = (mbps * 10.0).roundToInt() / 10.0
-                        dlSamples.add(rounded)
-                        val frac = (dlTotalBytes.toFloat() / downloadBytesTarget.toFloat()).coerceIn(0f, 1f)
-                        onProgress(
-                            SpeedProgressUpdate(
-                                phaseLabel = "Downloading... ${String.format("%.1f", dlTotalBytes / 1_000_000.0)} / 15.0 MB",
-                                liveMbps = rounded,
-                                progress = 0.22f + (frac * 0.42f),
-                                sample = rounded
-                            )
-                        )
-                        lastEmitNs = now
+            for (mirror in mirrors) {
+                if (!currentCoroutineContext().isActive) return@withContext Result.failure(IOException("Cancelled"))
+                try {
+                    val dlReq = Request.Builder()
+                        .url(mirror.url)
+                        .withSpeedTestGetHeaders(mirror.referer)
+                        .get()
+                        .build()
+
+                    val startNs = System.nanoTime()
+                    var lastEmitNs = startNs
+                    var readBytes = 0L
+                    var succeeded = false
+
+                    httpClient.newCall(dlReq).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            lastDownloadError = "${mirror.label} HTTP ${resp.code}"
+                            return@use
+                        }
+                        val stream = resp.body?.byteStream()
+                        if (stream == null) {
+                            lastDownloadError = "${mirror.label} empty response"
+                            return@use
+                        }
+                        val buf = ByteArray(32 * 1024)
+                        while (currentCoroutineContext().isActive) {
+                            val read = stream.read(buf)
+                            if (read == -1) break
+                            readBytes += read
+                            val now = System.nanoTime()
+                            val elapsedSec = (now - startNs) / 1_000_000_000.0
+                            if (now - lastEmitNs >= 180_000_000L && elapsedSec > 0.08) {
+                                val mbps = ((readBytes * 8.0) / elapsedSec) / 1_000_000.0
+                                val rounded = (mbps * 10.0).roundToInt() / 10.0
+                                val frac = (readBytes.toFloat() / mirror.expectedBytes.toFloat()).coerceIn(0f, 1f)
+                                val targetMb = mirror.expectedBytes / 1_000_000.0
+                                onProgress(
+                                    SpeedProgressUpdate(
+                                        phaseLabel = "Downloading (${mirror.label})... ${String.format("%.1f", readBytes / 1_000_000.0)} / ${String.format("%.1f", targetMb)} MB",
+                                        liveMbps = rounded,
+                                        progress = 0.22f + (frac * 0.42f),
+                                        sample = rounded
+                                    )
+                                )
+                                lastEmitNs = now
+                            }
+                            if (readBytes >= targetDownloadBytes || (elapsedSec > 10.0 && readBytes > 250_000L)) break
+                        }
+                        if (readBytes > 64 * 1024L) {
+                            dlTotalBytes = readBytes
+                            dlElapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                            usedDownloadServer = mirror.label
+                            succeeded = true
+                        } else {
+                            lastDownloadError = "${mirror.label} returned too little data"
+                        }
                     }
-                    // Cap long runs on very slow connections at 12s
-                    if (elapsedSec > 12.0 && dlTotalBytes > 250_000L) break
+
+                    if (succeeded) break
+                } catch (e: Throwable) {
+                    lastDownloadError = "${mirror.label}: ${e.message ?: "network error"}"
                 }
             }
 
-            val dlElapsedSec = ((System.nanoTime() - dlStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+            if (dlTotalBytes == 0L) {
+                return@withContext Result.failure(IOException("Download failed (${lastDownloadError ?: "unreachable"})"))
+            }
+
             val finalDl = ((((dlTotalBytes * 8.0) / dlElapsedSec) / 1_000_000.0) * 10.0).roundToInt() / 10.0
 
             onProgress(
                 SpeedProgressUpdate(
-                    phaseLabel = "Uploading real payload to Cloudflare...",
+                    phaseLabel = "Starting real upload test...",
                     liveMbps = finalDl,
                     progress = 0.65f,
                     finalDownloadMbps = finalDl
                 )
             )
 
-            // 3. Real Upload (3 MB random bytes POST)
-            val uploadTotalBytes = 3_000_000
-            val payload = ByteArray(uploadTotalBytes)
-            Random(42L).nextBytes(payload)
+            // 3. Real Upload — Cloudflare first (2 MB), fallback to httpbin/postman-echo (1 MB)
+            val uploadTargets = listOf(
+                Triple("Cloudflare", "https://speed.cloudflare.com/__up", 2_000_000),
+                Triple("Postman Echo", "https://postman-echo.com/post", 1_000_000),
+                Triple("HTTPBin", "https://httpbin.org/post", 1_000_000)
+            )
 
-            val ulStartNs = System.nanoTime()
-            var ulLastEmitNs = ulStartNs
-            var ulSentBytes = 0L
+            var finalUl = 0.0
+            var uploadSucceeded = false
+            var lastUploadError: String? = null
 
-            val body = object : RequestBody() {
-                override fun contentType() = "application/octet-stream".toMediaType()
-                override fun contentLength() = uploadTotalBytes.toLong()
-                override fun writeTo(sink: BufferedSink) {
-                    var offset = 0
-                    val chunk = 32 * 1024
-                    while (offset < uploadTotalBytes) {
-                        val count = minOf(chunk, uploadTotalBytes - offset)
-                        sink.write(payload, offset, count)
-                        offset += count
-                        ulSentBytes += count
-                        val now = System.nanoTime()
-                        val elapsedSec = (now - ulStartNs) / 1_000_000_000.0
-                        if (now - ulLastEmitNs >= 180_000_000L && elapsedSec > 0.08) {
-                            val mbps = ((ulSentBytes * 8.0) / elapsedSec) / 1_000_000.0
-                            val rounded = (mbps * 10.0).roundToInt() / 10.0
-                            val frac = (ulSentBytes.toFloat() / uploadTotalBytes.toFloat()).coerceIn(0f, 1f)
-                            kotlinx.coroutines.runBlocking {
-                                onProgress(
-                                    SpeedProgressUpdate(
-                                        phaseLabel = "Uploading... ${String.format("%.1f", ulSentBytes / 1_000_000.0)} / 3.0 MB",
-                                        liveMbps = rounded,
-                                        progress = 0.65f + (frac * 0.32f),
-                                        sample = rounded
-                                    )
-                                )
+            for ((label, url, totalBytes) in uploadTargets) {
+                if (!currentCoroutineContext().isActive) return@withContext Result.failure(IOException("Cancelled"))
+                try {
+                    val payload = ByteArray(totalBytes)
+                    Random(42L).nextBytes(payload)
+
+                    val ulStartNs = System.nanoTime()
+                    var ulLastEmitNs = ulStartNs
+                    var ulSentBytes = 0L
+
+                    val body = object : RequestBody() {
+                        override fun contentType() = "application/octet-stream".toMediaType()
+                        override fun contentLength() = totalBytes.toLong()
+                        override fun writeTo(sink: BufferedSink) {
+                            var offset = 0
+                            val chunk = 32 * 1024
+                            while (offset < totalBytes) {
+                                val count = minOf(chunk, totalBytes - offset)
+                                sink.write(payload, offset, count)
+                                offset += count
+                                ulSentBytes += count
+                                val now = System.nanoTime()
+                                val elapsedSec = (now - ulStartNs) / 1_000_000_000.0
+                                if (now - ulLastEmitNs >= 180_000_000L && elapsedSec > 0.08) {
+                                    val mbps = ((ulSentBytes * 8.0) / elapsedSec) / 1_000_000.0
+                                    val rounded = (mbps * 10.0).roundToInt() / 10.0
+                                    val frac = (ulSentBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                    kotlinx.coroutines.runBlocking {
+                                        onProgress(
+                                            SpeedProgressUpdate(
+                                                phaseLabel = "Uploading ($label)... ${String.format("%.1f", ulSentBytes / 1_000_000.0)} / ${String.format("%.1f", totalBytes / 1_000_000.0)} MB",
+                                                liveMbps = rounded,
+                                                progress = 0.65f + (frac * 0.32f),
+                                                sample = rounded
+                                            )
+                                        )
+                                    }
+                                    ulLastEmitNs = now
+                                }
                             }
-                            ulLastEmitNs = now
                         }
                     }
+
+                    val referer = if (label == "Cloudflare") "https://speed.cloudflare.com/" else url
+                    val origin = if (label == "Cloudflare") "https://speed.cloudflare.com" else url.substringBefore("/post")
+                    val ulReq = Request.Builder()
+                        .url(url)
+                        .withSpeedTestPostHeaders(origin = origin, referer = referer)
+                        .post(body)
+                        .build()
+
+                    httpClient.newCall(ulReq).execute().use { resp ->
+                        if (resp.isSuccessful && ulSentBytes > 0L) {
+                            val ulElapsedSec = ((System.nanoTime() - ulStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                            finalUl = ((((ulSentBytes * 8.0) / ulElapsedSec) / 1_000_000.0) * 10.0).roundToInt() / 10.0
+                            uploadSucceeded = true
+                        } else {
+                            lastUploadError = "$label HTTP ${resp.code}"
+                        }
+                    }
+                    if (uploadSucceeded) break
+                } catch (e: Throwable) {
+                    lastUploadError = "$label: ${e.message ?: "network error"}"
                 }
             }
 
-            val ulReq = Request.Builder()
-                .url("https://speed.cloudflare.com/__up")
-                .header("Cache-Control", "no-cache")
-                .post(body)
-                .build()
-
-            httpClient.newCall(ulReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IOException("Upload failed: HTTP ${resp.code}"))
-                }
+            if (!uploadSucceeded) {
+                // Still complete with real download result instead of discarding the entire test
+                onProgress(
+                    SpeedProgressUpdate(
+                        phaseLabel = "Download complete via $usedDownloadServer (upload blocked: ${lastUploadError ?: "error"})",
+                        liveMbps = finalDl,
+                        progress = 1f,
+                        finalDownloadMbps = finalDl,
+                        finalUploadMbps = 0.0
+                    )
+                )
+                return@withContext Result.success(Unit)
             }
-
-            val ulElapsedSec = ((System.nanoTime() - ulStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-            val finalUl = ((((ulSentBytes * 8.0) / ulElapsedSec) / 1_000_000.0) * 10.0).roundToInt() / 10.0
 
             onProgress(
                 SpeedProgressUpdate(
-                    phaseLabel = "Real speed test complete (speed.cloudflare.com)",
+                    phaseLabel = "Real speed test complete ($usedDownloadServer)",
                     liveMbps = finalDl,
                     progress = 1f,
                     finalDownloadMbps = finalDl,
