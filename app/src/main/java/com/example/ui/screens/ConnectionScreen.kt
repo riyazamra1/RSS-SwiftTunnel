@@ -319,7 +319,7 @@ fun ConnectionScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = profile?.endpoint?.take(22) ?: "No tunnel added",
+                            text = profile?.endpoint?.take(22) ?: "Auto WARP Edge",
                             style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -378,9 +378,7 @@ fun ConnectionScreen(
                 onClick = {
                     when {
                         isConnected -> onDisconnectClick()
-                        !isConnecting && !isDisconnecting -> {
-                            if (profile == null) onAddProfileClick() else onConnectClick()
-                        }
+                        !isConnecting && !isDisconnecting -> onConnectClick()
                     }
                 },
                 shape = CircleShape,
@@ -404,23 +402,18 @@ fun ConnectionScreen(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Icon(
-                        imageVector = when {
-                            isConnected -> Icons.Filled.Lock
-                            profile == null -> Icons.Filled.Add
-                            else -> Icons.Filled.PowerSettingsNew
-                        },
-                        contentDescription = if (isConnected) "Disconnect VPN" else if (profile == null) "Add WireGuard tunnel" else "Connect VPN",
+                        imageVector = if (isConnected) Icons.Filled.Lock else Icons.Filled.PowerSettingsNew,
+                        contentDescription = if (isConnected) "Disconnect VPN" else "Connect VPN",
                         tint = accentColor,
                         modifier = Modifier.size(42.dp)
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = when {
-                            uiState.connectionState == ConnectionState.CONNECTED -> "SECURED"
-                            uiState.connectionState == ConnectionState.CONNECTING -> "STARTING"
-                            uiState.connectionState == ConnectionState.DISCONNECTING -> "CLOSING"
-                            profile == null -> "ADD .CONF"
-                            else -> "CONNECT"
+                        text = when (uiState.connectionState) {
+                            ConnectionState.CONNECTED -> "SECURED"
+                            ConnectionState.CONNECTING -> "STARTING"
+                            ConnectionState.DISCONNECTING -> "CLOSING"
+                            ConnectionState.DISCONNECTED -> "CONNECT"
                         },
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
@@ -492,10 +485,10 @@ fun ConnectionScreen(
             horizontalArrangement = Arrangement.spacedBy(RssSpacing.xs)
         ) {
             RssTonalButton(
-                text = if (profile == null) "Add Tunnel" else "Tunnels",
-                icon = if (profile == null) Icons.Filled.Add else Icons.Outlined.VpnKey,
+                text = "Tunnels",
+                icon = Icons.Outlined.VpnKey,
                 tone = RssTone.PRIMARY,
-                onClick = if (profile == null) onAddProfileClick else onServerClick,
+                onClick = onServerClick,
                 modifier = Modifier
                     .weight(1f)
                     .testTag("add_or_tunnels_button")
@@ -550,7 +543,7 @@ fun ConnectionScreen(
 
         // Selected Tunnel Profile RSS Card
         RssCard(
-            onClick = if (profile == null) onAddProfileClick else onServerClick,
+            onClick = onServerClick,
             contentPadding = PaddingValues(horizontal = RssSpacing.md, vertical = 14.dp),
             modifier = Modifier
                 .fillMaxWidth()
@@ -563,31 +556,29 @@ fun ConnectionScreen(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     RssIconBadge(
-                        icon = if (profile == null) Icons.Filled.Add else Icons.Outlined.VpnKey,
+                        icon = Icons.Outlined.VpnKey,
                         tone = if (isConnected) RssTone.SUCCESS else RssTone.PRIMARY
                     )
                     Spacer(modifier = Modifier.width(RssSpacing.sm))
                     Column {
                         Text(
-                            text = if (profile == null) "NO TUNNEL CONFIGURED" else "ACTIVE WIREGUARD PROFILE",
+                            text = if (profile == null) "DEFAULT AUTO TUNNEL" else "ACTIVE WIREGUARD PROFILE",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = profile?.name ?: "Import or paste a WireGuard .conf",
+                            text = profile?.name ?: "Cloudflare WARP (Auto)",
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (profile != null) {
-                            Text(
-                                text = profile.endpoint,
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        Text(
+                            text = profile?.endpoint ?: "Tap Connect for instant setup • Or manage custom .conf",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
                 Icon(

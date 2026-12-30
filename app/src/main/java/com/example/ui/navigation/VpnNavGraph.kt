@@ -60,9 +60,11 @@ import com.example.ui.screens.RssKitScreen
 import com.example.ui.screens.ServerListScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SpeedTestScreen
+import com.example.ui.screens.UpdateAvailableDialog
 import com.example.ui.screens.formatDataSize
 import com.example.ui.screens.formatDuration
 import com.example.ui.theme.SwiftTheme
+import com.example.update.GitHubUpdateManager
 import com.example.viewmodel.VpnUiState
 import kotlinx.coroutines.launch
 
@@ -109,6 +111,12 @@ fun VpnNavGraph(
     onThemeModeChanged: (ThemeMode) -> Unit,
     onRegenerateKeyPair: () -> Unit,
     onClearSessionLogs: () -> Unit,
+    onSaveGitHubRepo: (String) -> Unit,
+    onToggleAutoCheckUpdates: (Boolean) -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onDismissUpdateDialog: () -> Unit,
+    onSkipUpdateVersion: (String) -> Unit,
     onBannerConsumed: () -> Unit
 ) {
     val navController = rememberNavController()
@@ -344,6 +352,10 @@ fun VpnNavGraph(
                     onThemeModeChanged = onThemeModeChanged,
                     onRegenerateKeyPair = onRegenerateKeyPair,
                     onClearSessionLogs = onClearSessionLogs,
+                    onSaveGitHubRepo = onSaveGitHubRepo,
+                    onToggleAutoCheckUpdates = onToggleAutoCheckUpdates,
+                    onCheckForUpdates = onCheckForUpdates,
+                    onOpenUpdateDialog = onOpenUpdateDialog,
                     onOpenRssKit = {
                         navController.navigate(Screen.RssKit.route) {
                             launchSingleTop = true
@@ -380,6 +392,19 @@ fun VpnNavGraph(
             dataUsedLabel = formatDataSize(uiState.dataTransferredMb),
             onConfirmDisconnect = onDisconnectConfirmed,
             onDismiss = { showDisconnectConfirm = false }
+        )
+    }
+
+    val pendingRelease = uiState.update.availableRelease
+    if (uiState.update.showUpdateDialog && pendingRelease != null) {
+        UpdateAvailableDialog(
+            release = pendingRelease,
+            onOpenUrl = { url ->
+                val ok = GitHubUpdateManager.openExternalUrl(context, url)
+                if (!ok) showMessage("Unable to open GitHub link on this device")
+            },
+            onSkipVersion = onSkipUpdateVersion,
+            onDismiss = onDismissUpdateDialog
         )
     }
 }

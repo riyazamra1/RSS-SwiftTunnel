@@ -42,7 +42,11 @@ data class PersistedVpnSettings(
     val excludedApps: Set<String> = emptySet(),
     val keyPair: WireGuardKeyPair? = null,
     val speedHistory: List<SpeedTestRecord> = emptyList(),
-    val sessionLogs: List<SessionLogItem> = emptyList()
+    val sessionLogs: List<SessionLogItem> = emptyList(),
+    val githubRepo: String = "",
+    val autoCheckUpdates: Boolean = true,
+    val skippedUpdateTag: String = "",
+    val lastUpdateCheckLabel: String = ""
 )
 
 class VpnPreferencesRepository(private val context: Context) {
@@ -67,6 +71,10 @@ class VpnPreferencesRepository(private val context: Context) {
         val WG_KEY_DATE = stringPreferencesKey("wg_key_date")
         val SPEED_HISTORY_JSON = stringPreferencesKey("speed_history_json")
         val SESSION_LOGS_JSON = stringPreferencesKey("session_logs_json")
+        val GITHUB_REPO = stringPreferencesKey("github_repo_slug")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag")
+        val LAST_UPDATE_CHECK = stringPreferencesKey("last_update_check_label")
     }
 
     val settingsFlow: Flow<PersistedVpnSettings> = context.vpnDataStore.data.map { prefs ->
@@ -100,7 +108,11 @@ class VpnPreferencesRepository(private val context: Context) {
             excludedApps = prefs[Keys.EXCLUDED_APPS] ?: emptySet(),
             keyPair = keyPair,
             speedHistory = decodeSpeedHistory(prefs[Keys.SPEED_HISTORY_JSON]),
-            sessionLogs = decodeSessionLogs(prefs[Keys.SESSION_LOGS_JSON])
+            sessionLogs = decodeSessionLogs(prefs[Keys.SESSION_LOGS_JSON]),
+            githubRepo = prefs[Keys.GITHUB_REPO] ?: "",
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            skippedUpdateTag = prefs[Keys.SKIPPED_UPDATE_TAG] ?: "",
+            lastUpdateCheckLabel = prefs[Keys.LAST_UPDATE_CHECK] ?: ""
         )
     }
 
@@ -192,6 +204,22 @@ class VpnPreferencesRepository(private val context: Context) {
         val created = RealWireGuardManager.generateRealKeyPair()
         saveKeyPair(created)
         return created
+    }
+
+    suspend fun setGitHubRepo(slug: String) {
+        context.vpnDataStore.edit { it[Keys.GITHUB_REPO] = slug.trim() }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.vpnDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+    }
+
+    suspend fun setSkippedUpdateTag(tag: String) {
+        context.vpnDataStore.edit { it[Keys.SKIPPED_UPDATE_TAG] = tag }
+    }
+
+    suspend fun setLastUpdateCheckLabel(label: String) {
+        context.vpnDataStore.edit { it[Keys.LAST_UPDATE_CHECK] = label }
     }
 
     suspend fun saveSpeedHistory(records: List<SpeedTestRecord>) {

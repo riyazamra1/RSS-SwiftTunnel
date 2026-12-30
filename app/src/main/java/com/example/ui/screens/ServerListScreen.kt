@@ -215,16 +215,16 @@ fun ServerListScreen(
                                 RssIconBadge(Icons.Outlined.VpnKey, tone = RssTone.PRIMARY)
                                 Spacer(modifier = Modifier.width(RssSpacing.sm))
                                 Column {
-                                    Text("No WireGuard .conf imported yet", style = MaterialTheme.typography.titleSmall)
+                                    Text("Automatic WARP Ready", style = MaterialTheme.typography.titleSmall)
                                     Text(
-                                        text = "Real VPN encryption requires a real WireGuard server peer.",
+                                        text = "Tap Connect on the main screen to auto-setup Cloudflare WARP.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
                             Text(
-                                text = "Import a .conf file or paste your config from your own VPS (Hetzner, Oracle, DigitalOcean, home router) or provider (Mullvad, Proton, IVPN). All traffic is encrypted natively via WireGuard GoBackend.",
+                                text = "Optional: import or paste a custom WireGuard .conf file from your own VPS (Hetzner, Oracle, home router) or provider (Mullvad, Proton, IVPN) anytime.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

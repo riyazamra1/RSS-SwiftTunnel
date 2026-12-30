@@ -54,6 +54,12 @@ class MainActivity : ComponentActivity() {
                         onThemeModeChanged = viewModel::setThemeMode,
                         onRegenerateKeyPair = viewModel::regenerateKeyPair,
                         onClearSessionLogs = viewModel::clearSessionLogs,
+                        onSaveGitHubRepo = viewModel::saveGitHubRepo,
+                        onToggleAutoCheckUpdates = viewModel::toggleAutoCheckUpdates,
+                        onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+                        onOpenUpdateDialog = viewModel::openUpdateDialog,
+                        onDismissUpdateDialog = viewModel::dismissUpdateDialog,
+                        onSkipUpdateVersion = viewModel::skipUpdateVersion,
                         onBannerConsumed = viewModel::clearStatusBanner
                     )
                 }

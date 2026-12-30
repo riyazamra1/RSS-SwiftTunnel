@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CallSplit
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Key
@@ -24,8 +25,10 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.SettingsBackupRestore
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.VpnKey
+import com.example.BuildConfig
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -78,6 +81,10 @@ fun SettingsScreen(
     onThemeModeChanged: (ThemeMode) -> Unit,
     onRegenerateKeyPair: () -> Unit,
     onClearSessionLogs: () -> Unit,
+    onSaveGitHubRepo: (String) -> Unit,
+    onToggleAutoCheckUpdates: (Boolean) -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
     onOpenRssKit: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
@@ -85,6 +92,7 @@ fun SettingsScreen(
     var showDnsDialog by remember { mutableStateOf(false) }
     var showSplitTunnelDialog by remember { mutableStateOf(false) }
     var showKeysDialog by remember { mutableStateOf(false) }
+    var showRepoDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -313,6 +321,89 @@ fun SettingsScreen(
 
             item {
                 Spacer(modifier = Modifier.height(RssSpacing.xxs))
+                RssSectionHeader("App Updates (GitHub Releases)")
+            }
+
+            if (uiState.update.availableRelease != null) {
+                item {
+                    val rel = uiState.update.availableRelease
+                    RssActionRow(
+                        icon = Icons.Outlined.CloudDownload,
+                        title = "Update Available: ${rel.tagName}",
+                        subtitle = "${rel.title} • Tap to view changelog & open release",
+                        badge = "NEW",
+                        tone = RssTone.SUCCESS,
+                        onClick = onOpenUpdateDialog,
+                        testTag = "update_available_card"
+                    )
+                }
+            }
+
+            item {
+                val repoSubtitle = if (uiState.update.repoSlug.isBlank()) {
+                    "Not configured • Tap to set owner/repo"
+                } else {
+                    "${uiState.update.repoSlug} • v${BuildConfig.VERSION_NAME}"
+                }
+                RssActionRow(
+                    icon = Icons.Outlined.SystemUpdate,
+                    title = "GitHub Release Source",
+                    subtitle = repoSubtitle,
+                    badge = if (uiState.update.repoSlug.isNotBlank()) "LINKED" else "SETUP",
+                    onClick = { showRepoDialog = true },
+                    testTag = "github_repo_card"
+                )
+            }
+
+            item {
+                RssToggleRow(
+                    icon = Icons.Outlined.SystemUpdate,
+                    title = "Auto-Check on Launch",
+                    subtitle = "Automatically check GitHub Releases when the app opens",
+                    checked = uiState.update.autoCheckEnabled,
+                    onCheckedChange = onToggleAutoCheckUpdates,
+                    tone = RssTone.PRIMARY,
+                    testTag = "auto_check_updates_toggle"
+                )
+            }
+
+            item {
+                RssCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = RssSpacing.xs)) {
+                            Text(
+                                text = uiState.update.statusMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (uiState.update.lastCheckedLabel.isNotBlank()) {
+                                Text(
+                                    text = "Last checked: ${uiState.update.lastCheckedLabel}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                if (uiState.update.repoSlug.isBlank()) showRepoDialog = true
+                                else onCheckForUpdates()
+                            },
+                            enabled = !uiState.update.isChecking,
+                            modifier = Modifier.testTag("check_updates_button")
+                        ) {
+                            Text(if (uiState.update.isChecking) "Checking..." else "Check Now")
+                        }
+                    }
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(RssSpacing.xxs))
                 RssSectionHeader("RSS Kit & Appearance")
             }
 
@@ -438,6 +529,14 @@ fun SettingsScreen(
             onRegenerate = onRegenerateKeyPair,
             onCopied = onShowMessage,
             onDismiss = { showKeysDialog = false }
+        )
+    }
+
+    if (showRepoDialog) {
+        GitHubRepoConfigDialog(
+            currentRepo = uiState.update.repoSlug,
+            onSave = onSaveGitHubRepo,
+            onDismiss = { showRepoDialog = false }
         )
     }
 }
