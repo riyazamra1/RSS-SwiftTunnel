@@ -1,0 +1,6 @@
+{
+  "name": "RSS SwiftTunnel",
+  "description": "Fast, secure, and modern mobile VPN app with WireGuard tunneling, real-time speed monitoring, server selection, kill switch, and split tunneling",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,63 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.navigation.VpnNavGraph
+import com.example.ui.theme.MyApplicationTheme
+import com.example.viewmodel.VpnViewModel
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: VpnViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            MyApplicationTheme(themeMode = uiState.themeMode) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    VpnNavGraph(
+                        uiState = uiState,
+                        splitTunnelApps = viewModel.splitTunnelApps,
+                        buildWireGuardConfig = viewModel::buildWireGuardConfig,
+                        onConnectClick = viewModel::connect,
+                        onDisconnectConfirmed = viewModel::disconnect,
+                        onProfileSelected = viewModel::selectProfile,
+                        onAddProfileFromConf = viewModel::addProfileFromConf,
+                        onImportConfUri = viewModel::importConfFromUri,
+                        onDeleteProfile = viewModel::deleteProfile,
+                        onToggleFavoriteProfile = viewModel::toggleFavoriteProfile,
+                        onRefreshPings = viewModel::refreshPings,
+                        onRefreshIp = viewModel::refreshNetworkAndIp,
+                        onSearchQueryChanged = viewModel::setSearchQuery,
+                        onStartSpeedTest = viewModel::startRealSpeedTest,
+                        onRunSecurityAudit = viewModel::runRealSecurityAudit,
+                        onClearSpeedHistory = viewModel::clearSpeedHistory,
+                        onProtocolSelected = viewModel::setProtocol,
+                        onDnsSelected = viewModel::setDns,
+                        onMtuChanged = viewModel::setMtuSize,
+                        onUseProfileDefaultsChanged = viewModel::toggleUseProfileDefaults,
+                        onKillSwitchChanged = viewModel::toggleKillSwitch,
+                        onSplitTunnelingChanged = viewModel::toggleSplitTunneling,
+                        onToggleAppExclusion = viewModel::toggleAppExclusion,
+                        onSetAllAppsExcluded = viewModel::setAllAppsExcluded,
+                        onIpv6GuardChanged = viewModel::toggleIpv6LeakGuard,
+                        onThemeModeChanged = viewModel::setThemeMode,
+                        onRegenerateKeyPair = viewModel::regenerateKeyPair,
+                        onClearSessionLogs = viewModel::clearSessionLogs,
+                        onBannerConsumed = viewModel::clearStatusBanner
+                    )
+                }
+            }
+        }
+    }
+}
