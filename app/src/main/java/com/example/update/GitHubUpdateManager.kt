@@ -55,83 +55,121 @@ object GitHubUpdateManager {
     fun isValidRepoSlug(slug: String): Boolean = slugRegex.matches(slug)
 
     suspend fun checkLatestRelease(
-        rawRepo: String,
+        rawRepo: String = BuildConfig.GITHUB_REPO_SLUG,
         currentVersion: String = BuildConfig.VERSION_NAME
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
         val slug = normalizeRepoSlug(rawRepo)
         if (!isValidRepoSlug(slug)) {
-            return@withContext UpdateCheckResult.Error("Enter a valid GitHub repository (owner/repo)")
+            return@withContext UpdateCheckResult.Error("Auto-configured when built from GitHub Actions")
         }
 
-        val url = "https://api.github.com/repos/$slug/releases/latest"
-        val request = Request.Builder()
-            .url(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "RSS-SwiftTunnel/${currentVersion}")
-            .get()
-            .build()
+        val endpoints = listOf(
+            "https://api.github.com/repos/$slug/releases/latest",
+            "https://api.github.com/repos/$slug/releases?per_page=5"
+        )
 
-        runCatching {
-            client.newCall(request).execute().use { response ->
-                when (response.code) {
-                    404 -> return@withContext UpdateCheckResult.Error("Repository or published release not found ($slug)")
-                    403 -> return@withContext UpdateCheckResult.Error("GitHub API rate limit reached. Try again later.")
-                }
-                if (!response.isSuccessful) {
-                    return@withContext UpdateCheckResult.Error("GitHub returned HTTP ${response.code}")
-                }
-                val jsonText = response.body?.string().orEmpty()
-                val obj = JSONObject(jsonText)
-                val tag = obj.optString("tag_name").trim()
-                if (tag.isEmpty()) {
-                    return@withContext UpdateCheckResult.Error("Latest release has no version tag")
-                }
-                val htmlUrl = obj.optString("html_url").trim()
-                val title = obj.optString("name").trim().ifBlank { tag }
-                val body = obj.optString("body").trim().ifBlank { "No release notes provided." }
-                val publishedAt = obj.optString("published_at").take(10)
+        var lastErrorMsg: String? = null
+        for (url in endpoints) {
+            val request = Request.Builder()
+                .url(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "RSS-SwiftTunnel/$currentVersion")
+                .get()
+                .build()
 
-                var apkName: String? = null
-                var apkUrl: String? = null
-                var apkSize = 0L
-                val assets = obj.optJSONArray("assets")
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val a = assets.getJSONObject(i)
-                        val name = a.optString("name")
-                        if (name.endsWith(".apk", ignoreCase = true)) {
-                            val dl = a.optString("browser_download_url")
-                            if (isSafeGitHubUrl(dl)) {
-                                apkName = name
-                                apkUrl = dl
-                                apkSize = a.optLong("size", 0L)
+            val result = runCatching {
+                client.newCall(request).execute().use { response ->
+                    when (response.code) {
+                        404 -> {
+                            lastErrorMsg = "No GitHub releases published yet ($slug)"
+                            return@use null
+                        }
+                        403 -> return@withContext UpdateCheckResult.Error("GitHub API rate limit reached. Try again later.")
+                    }
+                    if (!response.isSuccessful) {
+                        lastErrorMsg = "GitHub returned HTTP ${response.code}"
+                        return@use null
+                    }
+                    val jsonText = response.body?.string()?.trim().orEmpty()
+                    val obj: JSONObject? = if (jsonText.startsWith("[")) {
+                        val arr = org.json.JSONArray(jsonText)
+                        var picked: JSONObject? = null
+                        for (i in 0 until arr.length()) {
+                            val cand = arr.getJSONObject(i)
+                            if (!cand.optBoolean("draft", false)) {
+                                picked = cand
                                 break
                             }
                         }
+                        picked
+                    } else if (jsonText.startsWith("{")) {
+                        JSONObject(jsonText)
+                    } else {
+                        null
+                    }
+
+                    if (obj == null) {
+                        lastErrorMsg = "No GitHub releases published yet ($slug)"
+                        return@use null
+                    }
+
+                    val tag = obj.optString("tag_name").trim()
+                    if (tag.isEmpty()) {
+                        lastErrorMsg = "Latest release has no version tag"
+                        return@use null
+                    }
+                    val htmlUrl = obj.optString("html_url").trim()
+                    val title = obj.optString("name").trim().ifBlank { tag }
+                    val body = obj.optString("body").trim().ifBlank { "No release notes provided." }
+                    val publishedAt = obj.optString("published_at").take(10)
+
+                    var apkName: String? = null
+                    var apkUrl: String? = null
+                    var apkSize = 0L
+                    val assets = obj.optJSONArray("assets")
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val a = assets.getJSONObject(i)
+                            val name = a.optString("name")
+                            if (name.endsWith(".apk", ignoreCase = true)) {
+                                val dl = a.optString("browser_download_url")
+                                if (isSafeGitHubUrl(dl)) {
+                                    apkName = name
+                                    apkUrl = dl
+                                    apkSize = a.optLong("size", 0L)
+                                    break
+                                }
+                            }
+                        }
+                    }
+
+                    val safeHtmlUrl = if (isSafeGitHubUrl(htmlUrl)) htmlUrl else "https://github.com/$slug/releases/latest"
+                    val info = GitHubReleaseInfo(
+                        tagName = tag,
+                        title = title,
+                        body = body,
+                        publishedAt = publishedAt,
+                        htmlUrl = safeHtmlUrl,
+                        apkName = apkName,
+                        apkDownloadUrl = apkUrl,
+                        apkSizeBytes = apkSize
+                    )
+
+                    if (compareVersions(tag, currentVersion) > 0) {
+                        UpdateCheckResult.UpdateAvailable(info)
+                    } else {
+                        UpdateCheckResult.UpToDate(tag)
                     }
                 }
-
-                val safeHtmlUrl = if (isSafeGitHubUrl(htmlUrl)) htmlUrl else "https://github.com/$slug/releases/latest"
-                val info = GitHubReleaseInfo(
-                    tagName = tag,
-                    title = title,
-                    body = body,
-                    publishedAt = publishedAt,
-                    htmlUrl = safeHtmlUrl,
-                    apkName = apkName,
-                    apkDownloadUrl = apkUrl,
-                    apkSizeBytes = apkSize
-                )
-
-                if (compareVersions(tag, currentVersion) > 0) {
-                    UpdateCheckResult.UpdateAvailable(info)
-                } else {
-                    UpdateCheckResult.UpToDate(tag)
-                }
+            }.getOrElse { err ->
+                lastErrorMsg = err.message ?: "Unable to reach GitHub Releases"
+                null
             }
-        }.getOrElse { err ->
-            UpdateCheckResult.Error(err.message ?: "Unable to reach GitHub Releases")
+
+            if (result != null) return@withContext result
         }
+
+        UpdateCheckResult.Error(lastErrorMsg ?: "No GitHub releases found for $slug")
     }
 
     /**

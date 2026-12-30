@@ -84,7 +84,6 @@ fun SettingsScreen(
     onThemeModeChanged: (ThemeMode) -> Unit,
     onRegenerateKeyPair: () -> Unit,
     onClearSessionLogs: () -> Unit,
-    onSaveGitHubRepo: (String) -> Unit,
     onToggleAutoCheckUpdates: (Boolean) -> Unit,
     onCheckForUpdates: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
@@ -95,7 +94,6 @@ fun SettingsScreen(
     var showDnsDialog by remember { mutableStateOf(false) }
     var showSplitTunnelDialog by remember { mutableStateOf(false) }
     var showKeysDialog by remember { mutableStateOf(false) }
-    var showRepoDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -397,26 +395,14 @@ fun SettingsScreen(
             }
 
             item {
-                val repoSubtitle = if (uiState.update.repoSlug.isBlank()) {
-                    "Not configured • Tap to set owner/repo"
-                } else {
-                    "${uiState.update.repoSlug} • v${BuildConfig.VERSION_NAME}"
-                }
-                RssActionRow(
-                    icon = Icons.Outlined.SystemUpdate,
-                    title = "GitHub Release Source",
-                    subtitle = repoSubtitle,
-                    badge = if (uiState.update.repoSlug.isNotBlank()) "LINKED" else "SETUP",
-                    onClick = { showRepoDialog = true },
-                    testTag = "github_repo_card"
-                )
-            }
-
-            item {
                 RssToggleRow(
                     icon = Icons.Outlined.SystemUpdate,
                     title = "Auto-Check on Launch",
-                    subtitle = "Automatically check GitHub Releases when the app opens",
+                    subtitle = if (uiState.update.repoSlug.isNotBlank()) {
+                        "Auto-linked to ${uiState.update.repoSlug} (v${BuildConfig.VERSION_NAME})"
+                    } else {
+                        "Auto-links to your GitHub Releases when built via CI (v${BuildConfig.VERSION_NAME})"
+                    },
                     checked = uiState.update.autoCheckEnabled,
                     onCheckedChange = onToggleAutoCheckUpdates,
                     tone = RssTone.PRIMARY,
@@ -446,10 +432,7 @@ fun SettingsScreen(
                             }
                         }
                         TextButton(
-                            onClick = {
-                                if (uiState.update.repoSlug.isBlank()) showRepoDialog = true
-                                else onCheckForUpdates()
-                            },
+                            onClick = onCheckForUpdates,
                             enabled = !uiState.update.isChecking,
                             modifier = Modifier.testTag("check_updates_button")
                         ) {
@@ -565,14 +548,6 @@ fun SettingsScreen(
             onRegenerate = onRegenerateKeyPair,
             onCopied = onShowMessage,
             onDismiss = { showKeysDialog = false }
-        )
-    }
-
-    if (showRepoDialog) {
-        GitHubRepoConfigDialog(
-            currentRepo = uiState.update.repoSlug,
-            onSave = onSaveGitHubRepo,
-            onDismiss = { showRepoDialog = false }
         )
     }
 }

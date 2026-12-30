@@ -235,7 +235,7 @@ fun ServerListScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = "Auto Fastest (Cloudflare WARP)",
+                                        text = "Auto Fastest (Smart Edge)",
                                         style = MaterialTheme.typography.titleSmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -251,7 +251,7 @@ fun ServerListScreen(
                                     }
                                 }
                                 Text(
-                                    text = "Nearest WireGuard Anycast edge • Maximum local speed",
+                                    text = "Fastest local route • Keeps your local region",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -311,12 +311,21 @@ fun ServerListScreen(
                 }
             } else if (filteredCountries.isEmpty()) {
                 item(key = "no_country_match") {
-                    Text(
-                        text = "No country matches \"${uiState.searchQuery}\".",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = RssSpacing.xs)
-                    )
+                    RssCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(RssSpacing.xs)) {
+                            Text(
+                                text = "No country matches \"${uiState.searchQuery}\".",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            RssTonalButton(
+                                text = "Show All ${uiState.countryGroups.size} Countries",
+                                icon = Icons.Filled.Clear,
+                                tone = RssTone.PRIMARY,
+                                onClick = { onSearchQueryChanged("") }
+                            )
+                        }
+                    }
                 }
             } else {
                 items(filteredCountries, key = { "country_${it.countryCode}" }) { group ->

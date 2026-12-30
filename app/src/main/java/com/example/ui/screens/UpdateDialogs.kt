@@ -15,15 +15,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -37,76 +32,7 @@ import com.example.ui.rsskit.RssTone
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.SwiftTheme
 import com.example.update.GitHubReleaseInfo
-import com.example.update.GitHubUpdateManager
 import java.util.Locale
-
-@Composable
-fun GitHubRepoConfigDialog(
-    currentRepo: String,
-    onSave: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var input by remember { mutableStateOf(currentRepo) }
-    var errorText by remember { mutableStateOf<String?>(null) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("GitHub Releases Repo", style = MaterialTheme.typography.titleLarge) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(RssSpacing.xs)) {
-                Text(
-                    text = "Installed version: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "Enter the public GitHub repository that hosts your RSS SwiftTunnel releases. The app checks /releases/latest automatically.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = {
-                        input = it
-                        errorText = null
-                    },
-                    label = { Text("owner/repo or GitHub URL") },
-                    placeholder = { Text("e.g. zamrariyaz/rss-swifttunnel") },
-                    isError = errorText != null,
-                    supportingText = errorText?.let { msg -> { Text(msg) } },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("github_repo_input")
-                )
-                Text(
-                    text = "Note: Sign every release APK with the same keystore so Android updates in-place without uninstalling or losing your WireGuard profiles.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val normalized = GitHubUpdateManager.normalizeRepoSlug(input)
-                    if (normalized.isNotEmpty() && !GitHubUpdateManager.isValidRepoSlug(normalized)) {
-                        errorText = "Use format owner/repo (letters, numbers, -, _, .)"
-                    } else {
-                        onSave(normalized)
-                        onDismiss()
-                    }
-                },
-                modifier = Modifier.testTag("save_github_repo_button")
-            ) {
-                Text("Save & Check")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
 
 @Composable
 fun UpdateAvailableDialog(

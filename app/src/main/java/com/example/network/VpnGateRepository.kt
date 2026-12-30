@@ -4,6 +4,9 @@ import android.util.Base64
 import com.example.model.CountryLocationGroup
 import com.example.model.VpnGateServer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -12,57 +15,123 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 /**
- * Fetches live, real multi-country OpenVPN servers from the public VPNGate directory
- * (University of Tsukuba academic VPN relay project — no login or account required)
- * and automatically ranks servers in each country by highest bandwidth & lowest latency.
+ * Fetches live, real multi-country OpenVPN servers from VPNGate and uncensored
+ * CDN/GitHub mirrors (when mobile ISPs reset direct vpngate.net connections),
+ * merges them, and automatically ranks each country's relays by highest speed.
  */
 object VpnGateRepository {
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+    private val cdnClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
-    private val endpoints = listOf(
+    private val directClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    @Volatile
+    private var cachedGroups: List<CountryLocationGroup> = emptyList()
+
+    private val mirrorEndpoints = listOf(
+        "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv",
+        "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+        "https://cdn.statically.io/gh/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv"
+    )
+
+    private val directEndpoints = listOf(
         "https://www.vpngate.net/api/iphone/",
         "https://download.vpngate.jp/api/iphone/"
     )
 
     suspend fun fetchCountryGroups(): Result<List<CountryLocationGroup>> = withContext(Dispatchers.IO) {
         var lastError: Throwable? = null
-        for (url in endpoints) {
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .header(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                    )
-                    .get()
-                    .build()
 
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        lastError = IOException("VPNGate HTTP ${resp.code}")
-                        return@use
-                    }
-                    val body = resp.body?.string().orEmpty()
-                    val groups = parseCsvToCountryGroups(body)
-                    if (groups.isNotEmpty()) {
-                        return@withContext Result.success(groups)
-                    } else {
-                        lastError = IOException("No valid servers returned")
-                    }
+        val allServers = coroutineScope {
+            val mirrorJobs = mirrorEndpoints.map { url ->
+                async {
+                    fetchCsvFromUrl(url, cdnClient).onFailure { lastError = it }.getOrNull().orEmpty()
                 }
-            } catch (e: Throwable) {
-                lastError = e
             }
+            val directJobs = directEndpoints.map { url ->
+                async {
+                    fetchCsvFromUrl(url, directClient).onFailure { lastError = it }.getOrNull().orEmpty()
+                }
+            }
+            (mirrorJobs + directJobs).awaitAll().flatten()
         }
-        Result.failure(lastError ?: IOException("Unable to fetch live country servers"))
+
+        val groups = groupAndRankServers(allServers)
+        if (groups.isNotEmpty()) {
+            cachedGroups = groups
+            Result.success(groups)
+        } else if (cachedGroups.isNotEmpty()) {
+            Result.success(cachedGroups)
+        } else {
+            Result.failure(lastError ?: IOException("Unable to reach server directory"))
+        }
+    }
+
+    private fun fetchCsvFromUrl(url: String, client: OkHttpClient): Result<List<VpnGateServer>> {
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                )
+                .header("Accept", "text/plain,text/csv,*/*")
+                .get()
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return Result.failure(IOException("HTTP ${resp.code}"))
+                }
+                val body = resp.body?.string().orEmpty()
+                val parsed = parseCsvToServers(body)
+                if (parsed.isEmpty()) {
+                    Result.failure(IOException("Empty server feed"))
+                } else {
+                    Result.success(parsed)
+                }
+            }
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
     }
 
     internal fun parseCsvToCountryGroups(rawCsv: String): List<CountryLocationGroup> {
+        return groupAndRankServers(parseCsvToServers(rawCsv))
+    }
+
+    private fun groupAndRankServers(servers: List<VpnGateServer>): List<CountryLocationGroup> {
+        if (servers.isEmpty()) return emptyList()
+        val dedupedByIp = servers
+            .groupBy { it.ip }
+            .mapNotNull { (_, list) -> list.maxByOrNull { it.speedMbps } }
+
+        return dedupedByIp
+            .groupBy { it.countryCode }
+            .map { (code, list) ->
+                val ranked = list.sortedWith(
+                    compareByDescending<VpnGateServer> { it.speedMbps }
+                        .thenBy { it.pingMs ?: Int.MAX_VALUE }
+                        .thenByDescending { it.score }
+                ).take(5)
+                CountryLocationGroup(
+                    countryCode = code,
+                    countryName = ranked.first().countryName,
+                    servers = ranked
+                )
+            }
+            .sortedByDescending { it.bestSpeedMbps }
+    }
+
+    private fun parseCsvToServers(rawCsv: String): List<VpnGateServer> {
         val lines = rawCsv.lineSequence().toList()
         if (lines.size < 3) return emptyList()
 
@@ -72,7 +141,6 @@ object VpnGateRepository {
             if (trimmed.isEmpty() || trimmed.startsWith("*") || trimmed.startsWith("#")) continue
 
             val cols = parseCsvRow(trimmed)
-            // Standard VPNGate CSV format has 15 columns; col 14 is OpenVPN_ConfigData_Base64
             if (cols.size < 15) continue
 
             val hostName = cols[0].trim()
@@ -113,23 +181,7 @@ object VpnGateRepository {
                 )
             )
         }
-
-        // Group by country, and inside each country put the highest-speed + lowest-ping server first
         return servers
-            .groupBy { it.countryCode }
-            .map { (code, list) ->
-                val ranked = list.sortedWith(
-                    compareByDescending<VpnGateServer> { it.speedMbps }
-                        .thenBy { it.pingMs ?: Int.MAX_VALUE }
-                        .thenByDescending { it.score }
-                ).take(5)
-                CountryLocationGroup(
-                    countryCode = code,
-                    countryName = ranked.first().countryName,
-                    servers = ranked
-                )
-            }
-            .sortedByDescending { it.bestSpeedMbps }
     }
 
     private fun normalizeOvpnForMobile(raw: String): String {

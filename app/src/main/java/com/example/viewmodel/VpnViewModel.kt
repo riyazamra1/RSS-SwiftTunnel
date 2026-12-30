@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.VpnPreferencesRepository
 import com.example.model.ConnectionState
 import com.example.model.CountryLocationGroup
@@ -47,7 +48,7 @@ import kotlin.math.roundToInt
 
 data class SpeedTestUiState(
     val isTesting: Boolean = false,
-    val phaseLabel: String = "Tap Run Benchmark for a real Cloudflare speed test",
+    val phaseLabel: String = "Tap Run Benchmark for a real speed test",
     val liveGaugeMbps: Double = 0.0,
     val downloadMbps: Double = 0.0,
     val uploadMbps: Double = 0.0,
@@ -64,25 +65,29 @@ data class SpeedTestUiState(
 
 private fun defaultSecurityChecks(): List<SecurityCheckItem> = listOf(
     SecurityCheckItem("vpn", "VPN Interface (TUN)", "Checks Android TRANSPORT_VPN active state", SecurityCheckStatus.IDLE),
-    SecurityCheckItem("ip", "Public IP Lookup", "Queries real exit IP via api.ipify.org", SecurityCheckStatus.IDLE),
+    SecurityCheckItem("ip", "Public IP Lookup", "Queries real exit IP", SecurityCheckStatus.IDLE),
     SecurityCheckItem("dns", "Live DNS Resolution", "Measures real DNS lookup & active servers", SecurityCheckStatus.IDLE),
     SecurityCheckItem("ipv6", "IPv6 Exposure Check", "Inspects LinkProperties for global IPv6", SecurityCheckStatus.IDLE)
 )
 
 data class UpdateUiState(
-    val repoSlug: String = "",
+    val repoSlug: String = BuildConfig.GITHUB_REPO_SLUG,
     val autoCheckEnabled: Boolean = true,
     val skippedTag: String = "",
     val lastCheckedLabel: String = "",
     val isChecking: Boolean = false,
-    val statusMessage: String = "Configure a GitHub repository to check releases",
+    val statusMessage: String = if (BuildConfig.GITHUB_REPO_SLUG.isBlank()) {
+        "Auto-configured when built via GitHub Actions"
+    } else {
+        "Linked to ${BuildConfig.GITHUB_REPO_SLUG}"
+    },
     val availableRelease: GitHubReleaseInfo? = null,
     val showUpdateDialog: Boolean = false
 )
 
 data class VpnUiState(
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
-    val connectionPhase: String = "Tap Connect for instant WireGuard encryption",
+    val connectionPhase: String = "Select a country or tap Connect",
     val connectionError: String? = null,
     val handshakeProgress: Float = 0f,
     val profiles: List<WireGuardProfile> = emptyList(),
@@ -143,7 +148,8 @@ data class VpnUiState(
         get() = if (selectedCountryCode.isNotBlank()) {
             selectedCountryGroup?.countryName ?: selectedCountryCode
         } else {
-            selectedProfile?.name ?: "Cloudflare WARP (Auto)"
+            selectedProfile?.name?.replace("Cloudflare WARP (Auto)", "Auto Fastest (Smart Edge)")
+                ?: "Auto Fastest (Smart Edge)"
         }
 
     val activeDnsPrimary: String
@@ -151,7 +157,7 @@ data class VpnUiState(
 }
 
 private fun defaultProbeNodes(): List<NetworkProbeNode> = listOf(
-    NetworkProbeNode("cf", "Cloudflare Edge", "1.1.1.1", 443, "Global Anycast"),
+    NetworkProbeNode("cf", "Anycast Edge (1.1.1.1)", "1.1.1.1", 443, "Global Anycast"),
     NetworkProbeNode("gg", "Google DNS Edge", "8.8.8.8", 443, "Global Anycast"),
     NetworkProbeNode("q9", "Quad9 Security", "9.9.9.9", 443, "Global Anycast"),
     NetworkProbeNode("od", "OpenDNS Edge", "208.67.222.222", 443, "Global Anycast")
@@ -198,10 +204,15 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 val readyPhase = when {
                     saved.selectedCountryCode.isNotBlank() ->
                         "Ready: ${saved.selectedCountryCode} (Max Speed)"
-                    saved.profiles.isNotEmpty() ->
-                        "Ready to connect (${saved.profiles.firstOrNull { it.id == selectedId }?.name ?: "WireGuard"})"
-                    else -> "Tap Connect for instant WireGuard encryption"
+                    saved.profiles.isNotEmpty() -> {
+                        val pName = saved.profiles.firstOrNull { it.id == selectedId }?.name
+                            ?.replace("Cloudflare WARP (Auto)", "Auto Fastest (Smart Edge)")
+                            ?: "Auto Fastest"
+                        "Ready to connect ($pName)"
+                    }
+                    else -> "Select a country or tap Connect"
                 }
+                val autoRepoSlug = BuildConfig.GITHUB_REPO_SLUG.trim()
                 _uiState.update {
                     it.copy(
                         profiles = saved.profiles,
@@ -225,14 +236,14 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         sessionLogs = saved.sessionLogs,
                         connectionPhase = readyPhase,
                         update = UpdateUiState(
-                            repoSlug = saved.githubRepo,
+                            repoSlug = autoRepoSlug,
                             autoCheckEnabled = saved.autoCheckUpdates,
                             skippedTag = saved.skippedUpdateTag,
                             lastCheckedLabel = saved.lastUpdateCheckLabel,
-                            statusMessage = if (saved.githubRepo.isBlank()) {
-                                "Set your GitHub owner/repo to enable auto-check"
+                            statusMessage = if (autoRepoSlug.isBlank()) {
+                                "Auto-configured when built via GitHub Actions"
                             } else {
-                                "Watching ${saved.githubRepo}"
+                                "Linked to $autoRepoSlug"
                             }
                         )
                     )
@@ -376,21 +387,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 networkTransportLabel = snapshot.transportLabel,
                 systemDnsServers = snapshot.dnsServers,
                 isVpnTransportActive = snapshot.isVpnTransportActive || vpnUp,
-                isFetchingIp = snapshot.isOnline
+                isFetchingIp = true
             )
-        }
-        if (!snapshot.isOnline) {
-            _uiState.update {
-                it.copy(
-                    publicIpAddress = "Offline",
-                    publicCountry = "",
-                    publicCountryCode = "",
-                    publicCity = "",
-                    publicIsp = "",
-                    isFetchingIp = false
-                )
-            }
-            return
         }
         viewModelScope.launch {
             val res = RealNetworkEngine.fetchPublicIpGeo()
@@ -408,7 +406,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     onFailure = {
                         st.copy(
-                            publicIpAddress = "Unavailable",
+                            publicIpAddress = if (!snapshot.isOnline && !vpnUp) "Offline" else "Unavailable",
                             publicCountry = "",
                             publicCountryCode = "",
                             publicCity = "",
@@ -791,9 +789,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 connectionState = ConnectionState.CONNECTING,
                 connectionError = null,
                 connectionPhase = if (existingProfile == null) {
-                    "Setting up Cloudflare WARP tunnel..."
+                    "Connecting to fastest edge..."
                 } else {
-                    "Starting WireGuard (${existingProfile.name})..."
+                    "Starting WireGuard (${existingProfile.name.replace("Cloudflare WARP (Auto)", "Auto Fastest")})..."
                 },
                 handshakeProgress = if (existingProfile == null) 0.25f else 0.5f
             )
@@ -1028,7 +1026,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val sessionName = if (state.selectedCountryCode.isNotBlank()) {
             state.activeLocationDisplayName
         } else {
-            state.selectedProfile?.name ?: "Cloudflare WARP"
+            state.selectedProfile?.name?.replace("Cloudflare WARP (Auto)", "Auto Fastest") ?: "Auto Fastest"
         }
         val proto = if (state.selectedCountryCode.isNotBlank()) "OpenVPN" else "WireGuard"
         val endedAt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date())
@@ -1134,7 +1132,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                             speedTest = it.speedTest.copy(
                                 isTesting = false,
                                 phaseLabel = "Speed test failed",
-                                errorMessage = err.message ?: "Unable to connect to Cloudflare speed endpoint"
+                                errorMessage = err.message ?: "Unable to reach speed test server"
                             )
                         )
                     }
@@ -1276,31 +1274,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(statusBannerMessage = null) }
     }
 
-    fun saveGitHubRepo(rawRepo: String) {
-        val normalized = GitHubUpdateManager.normalizeRepoSlug(rawRepo)
-        _uiState.update { st ->
-            st.copy(
-                update = st.update.copy(
-                    repoSlug = normalized,
-                    skippedTag = "",
-                    availableRelease = if (normalized.isBlank()) null else st.update.availableRelease,
-                    statusMessage = if (normalized.isBlank()) {
-                        "Set your GitHub owner/repo to enable auto-check"
-                    } else {
-                        "Watching $normalized"
-                    }
-                )
-            )
-        }
-        viewModelScope.launch {
-            repo.setGitHubRepo(normalized)
-            repo.setSkippedUpdateTag("")
-            if (normalized.isNotBlank()) {
-                checkForUpdates(manual = true)
-            }
-        }
-    }
-
     fun toggleAutoCheckUpdates(enabled: Boolean) {
         _uiState.update { it.copy(update = it.update.copy(autoCheckEnabled = enabled)) }
         viewModelScope.launch { repo.setAutoCheckUpdates(enabled) }
@@ -1309,12 +1282,15 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     fun checkForUpdates(manual: Boolean = true) {
         val curUpdate = _uiState.value.update
         if (curUpdate.isChecking) return
-        if (curUpdate.repoSlug.isBlank()) {
+        val slug = curUpdate.repoSlug.ifBlank { BuildConfig.GITHUB_REPO_SLUG }
+        if (slug.isBlank()) {
             if (manual) {
                 _uiState.update {
                     it.copy(
-                        statusBannerMessage = "Set your GitHub repository first",
-                        update = it.update.copy(statusMessage = "Set your GitHub owner/repo to enable auto-check")
+                        statusBannerMessage = "Auto-links automatically when built via GitHub Actions",
+                        update = it.update.copy(
+                            statusMessage = "Auto-configured when built via GitHub Actions"
+                        )
                     )
                 }
             }
@@ -1322,12 +1298,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         _uiState.update {
-            it.copy(update = it.update.copy(isChecking = true, statusMessage = "Checking GitHub Releases..."))
+            it.copy(update = it.update.copy(isChecking = true, statusMessage = "Checking GitHub Releases ($slug)..."))
         }
 
         viewModelScope.launch {
             val checkedAt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date())
-            val res = GitHubUpdateManager.checkLatestRelease(curUpdate.repoSlug)
+            val res = GitHubUpdateManager.checkLatestRelease(slug)
             repo.setLastUpdateCheckLabel(checkedAt)
 
             when (res) {

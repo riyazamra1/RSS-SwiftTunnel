@@ -15,8 +15,11 @@ android {
     applicationId = "com.riyaz.rssswifttunnel"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    val ciRunNum = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+    versionCode = ciRunNum ?: 1
+    versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0"
+    val ciRepo = System.getenv("GITHUB_REPOSITORY")?.trim()?.replace("\"", "") ?: ""
+    buildConfigField("String", "GITHUB_REPO_SLUG", "\"$ciRepo\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

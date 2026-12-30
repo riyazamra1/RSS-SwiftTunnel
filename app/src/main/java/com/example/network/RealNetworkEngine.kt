@@ -20,6 +20,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 import java.util.Random
 import java.util.concurrent.TimeUnit
 import kotlin.math.pow
@@ -68,9 +69,10 @@ object RealNetworkEngine {
         .build()
 
     private val shortTimeoutClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .writeTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     fun getNetworkSnapshot(context: Context): RealNetworkSnapshot {
@@ -109,11 +111,20 @@ object RealNetworkEngine {
     }
 
     suspend fun fetchPublicIp(): Result<String> = withContext(Dispatchers.IO) {
-        val urls = listOf("https://api.ipify.org", "https://icanhazip.com", "https://checkip.amazonaws.com")
+        val urls = listOf(
+            "https://api.ipify.org",
+            "https://icanhazip.com",
+            "https://checkip.amazonaws.com",
+            "https://ifconfig.me/ip"
+        )
         var lastError: Throwable? = null
         for (url in urls) {
             try {
-                val req = Request.Builder().url(url).get().build()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
+                    .get()
+                    .build()
                 shortTimeoutClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val ip = resp.body?.string()?.trim().orEmpty()
@@ -130,7 +141,39 @@ object RealNetworkEngine {
     }
 
     suspend fun fetchPublicIpGeo(): Result<PublicIpGeoInfo> = withContext(Dispatchers.IO) {
-        try {
+        // 1. ipinfo.io (very fast, rarely blocks mobile carrier IPs)
+        runCatching {
+            val req = Request.Builder()
+                .url("https://ipinfo.io/json")
+                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            shortTimeoutClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    val ip = obj.optString("ip").trim()
+                    if (ip.isNotBlank()) {
+                        val cc = obj.optString("country").trim().uppercase()
+                        val countryName = if (cc.length == 2) {
+                            Locale("", cc).displayCountry.ifBlank { cc }
+                        } else cc
+                        return@withContext Result.success(
+                            PublicIpGeoInfo(
+                                ip = ip,
+                                country = countryName,
+                                countryCode = cc,
+                                city = obj.optString("city").trim(),
+                                isp = obj.optString("org").trim()
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. ipwho.is
+        runCatching {
             val req = Request.Builder()
                 .url("https://ipwho.is/")
                 .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
@@ -156,11 +199,37 @@ object RealNetworkEngine {
                     }
                 }
             }
-        } catch (_: Throwable) {
-            // Fall through to secondary geo lookup
         }
 
-        try {
+        // 3. freeipapi.com
+        runCatching {
+            val req = Request.Builder()
+                .url("https://freeipapi.com/api/json")
+                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            shortTimeoutClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    val ip = obj.optString("ipAddress").trim()
+                    if (ip.isNotBlank()) {
+                        val cc = obj.optString("countryCode").trim().uppercase()
+                        return@withContext Result.success(
+                            PublicIpGeoInfo(
+                                ip = ip,
+                                country = obj.optString("countryName").trim(),
+                                countryCode = cc,
+                                city = obj.optString("cityName").trim()
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. ipapi.co
+        runCatching {
             val req = Request.Builder()
                 .url("https://ipapi.co/json/")
                 .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
@@ -184,8 +253,38 @@ object RealNetworkEngine {
                     }
                 }
             }
-        } catch (_: Throwable) {
-            // Fall through to plain IP lookup
+        }
+
+        // 5. 1.1.1.1 trace fallback (always gives IP + 2-letter country code without JSON API limits)
+        runCatching {
+            val req = Request.Builder()
+                .url("https://1.1.1.1/cdn-cgi/trace")
+                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
+                .get()
+                .build()
+            shortTimeoutClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val lines = resp.body?.string().orEmpty().lineSequence()
+                        .mapNotNull { line ->
+                            val idx = line.indexOf('=')
+                            if (idx > 0) line.substring(0, idx) to line.substring(idx + 1).trim() else null
+                        }.toMap()
+                    val ip = lines["ip"].orEmpty()
+                    val cc = lines["loc"].orEmpty().uppercase()
+                    if (ip.isNotBlank()) {
+                        val countryName = if (cc.length == 2) {
+                            Locale("", cc).displayCountry.ifBlank { cc }
+                        } else ""
+                        return@withContext Result.success(
+                            PublicIpGeoInfo(
+                                ip = ip,
+                                country = countryName,
+                                countryCode = cc
+                            )
+                        )
+                    }
+                }
+            }
         }
 
         fetchPublicIp().map { ip -> PublicIpGeoInfo(ip = ip) }
@@ -334,7 +433,7 @@ object RealNetworkEngine {
             val targetDownloadBytes = 8_000_000L
             val mirrors = listOf(
                 DownloadMirror(
-                    label = "Cloudflare",
+                    label = "Edge CDN",
                     url = "https://speed.cloudflare.com/__down?bytes=8000000&t=${System.nanoTime()}",
                     expectedBytes = targetDownloadBytes,
                     referer = "https://speed.cloudflare.com/"

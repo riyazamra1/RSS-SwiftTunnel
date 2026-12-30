@@ -63,7 +63,7 @@ object WarpAutoProvisioner {
 
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    throw IllegalStateException("Auto-setup failed (HTTP ${response.code}). Import a .conf file in Tunnels instead.")
+                    throw IllegalStateException("Auto-connect unavailable (HTTP ${response.code}). Select a country from the list instead.")
                 }
                 val body = response.body?.string().orEmpty()
                 val root = JSONObject(body)
@@ -100,7 +100,7 @@ object WarpAutoProvisioner {
                 }
 
                 // Validate strictly with the official WireGuard Config parser
-                val parsed = RealWireGuardManager.parseProfileFromConf("Cloudflare WARP (Auto)", rawConf)
+                val parsed = RealWireGuardManager.parseProfileFromConf("Auto Fastest (Smart Edge)", rawConf)
                 parsed.getOrThrow()
             }
         }

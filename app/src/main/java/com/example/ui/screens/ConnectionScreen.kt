@@ -26,13 +26,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
@@ -44,8 +43,8 @@ import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,7 +53,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -165,13 +166,13 @@ fun ConnectionScreen(
     val locationTitle = uiState.activeLocationDisplayName
     val locationSubtitle = when {
         isCountryMode && activeCountryGroup != null ->
-            "Always Max Speed • ${activeCountryGroup.bestSpeedMbps} Mbps (${activeCountryGroup.serverCount} relays)"
+            "Max Speed • ${activeCountryGroup.bestSpeedMbps} Mbps (${activeCountryGroup.serverCount} relays)"
         isCountryMode ->
             "Country VPN • Always Max Speed"
-        profile == null -> "Auto WARP • Fastest nearest Anycast edge"
+        profile == null -> "Auto Fastest • Smart edge routing"
         inferredProfileCountry?.first?.isNotBlank() == true -> {
             if (inferredProfileCountry.first.contains("Anycast", ignoreCase = true)) {
-                "Auto WARP • Fastest nearest Anycast edge"
+                "Auto Fastest • Smart edge routing"
             } else {
                 "${inferredProfileCountry.first} • ${profile.endpoint}"
             }
@@ -179,14 +180,13 @@ fun ConnectionScreen(
         else -> "${profile.endpoint} • Tap to switch"
     }
 
-    val quickCountries = remember(uiState.countryGroups, uiState.favoriteCountryCodes, uiState.selectedCountryCode) {
-        uiState.countryGroups
-            .sortedWith(
-                compareByDescending<com.example.model.CountryLocationGroup> { it.countryCode == uiState.selectedCountryCode }
-                    .thenByDescending { uiState.favoriteCountryCodes.contains(it.countryCode) }
-                    .thenByDescending { it.bestSpeedMbps }
-            )
-            .take(6)
+    var countryDropdownExpanded by remember { mutableStateOf(false) }
+    val sortedCountries = remember(uiState.countryGroups, uiState.favoriteCountryCodes, uiState.selectedCountryCode) {
+        uiState.countryGroups.sortedWith(
+            compareByDescending<com.example.model.CountryLocationGroup> { uiState.favoriteCountryCodes.contains(it.countryCode) }
+                .thenByDescending { it.bestSpeedMbps }
+                .thenBy { it.bestPingMs ?: Int.MAX_VALUE }
+        )
     }
 
     Column(
@@ -536,112 +536,197 @@ fun ConnectionScreen(
 
         Spacer(modifier = Modifier.height(RssSpacing.md))
 
-        // Selected Location / Server Card
-        RssCard(
-            onClick = onServerClick,
-            contentPadding = PaddingValues(horizontal = RssSpacing.md, vertical = 14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("server_select_card")
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+        // Direct Country Dropdown Selector in Dashboard
+        Box(modifier = Modifier.fillMaxWidth()) {
+            RssCard(
+                onClick = { countryDropdownExpanded = true },
+                contentPadding = PaddingValues(horizontal = RssSpacing.md, vertical = 14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("server_select_card")
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    Surface(
-                        shape = RssShapes.tile,
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
-                        modifier = Modifier.size(42.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(text = locationFlag, fontSize = 22.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Surface(
+                            shape = RssShapes.tile,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(text = locationFlag, fontSize = 22.sp)
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(RssSpacing.sm))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "COUNTRY / LOCATION (TAP TO SELECT)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = locationTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (uiState.isLoadingCountries && uiState.countryGroups.isEmpty()) {
+                                    "Loading live countries..."
+                                } else {
+                                    locationSubtitle
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
-                    Spacer(modifier = Modifier.width(RssSpacing.sm))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "SELECTED LOCATION",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = locationTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = locationSubtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Filled.ArrowDropDown,
+                        contentDescription = "Open country list dropdown",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(26.dp)
+                    )
                 }
-                Icon(
-                    imageVector = Icons.Filled.ChevronRight,
-                    contentDescription = "Change country",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
-        }
 
-        // 1-Tap Quick Country Switcher
-        Spacer(modifier = Modifier.height(RssSpacing.xs))
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("quick_country_row"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            item(key = "quick_auto") {
-                FilterChip(
-                    selected = !isCountryMode,
-                    onClick = { onQuickSelectCountry("") },
-                    label = { Text("⚡ Auto Fast", maxLines = 1) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                )
-            }
-            items(quickCountries, key = { "quick_${it.countryCode}" }) { group ->
-                val flag = countryCodeToFlag(group.countryCode)
-                FilterChip(
-                    selected = uiState.selectedCountryCode == group.countryCode,
-                    onClick = { onQuickSelectCountry(group.countryCode) },
-                    label = {
-                        Text(
-                            text = "$flag ${group.countryName}",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+            DropdownMenu(
+                expanded = countryDropdownExpanded,
+                onDismissRequest = { countryDropdownExpanded = false },
+                modifier = Modifier
+                    .fillMaxWidth(0.9f)
+                    .testTag("country_dropdown_menu")
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "⚡ Auto Fastest (Smart Edge)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Nearest high-speed node",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (!isCountryMode) {
+                                Icon(
+                                    Icons.Filled.CheckCircle,
+                                    contentDescription = "Selected",
+                                    tint = SwiftTheme.colors.success,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = SwiftTheme.colors.successContainer,
-                        selectedLabelColor = SwiftTheme.colors.success
-                    )
-                )
-            }
-            item(key = "quick_all") {
-                FilterChip(
-                    selected = false,
-                    onClick = onServerClick,
-                    label = {
-                        Text(
-                            text = if (uiState.countryGroups.isNotEmpty()) {
-                                "All (${uiState.countryGroups.size}) →"
-                            } else {
-                                "Countries →"
-                            },
-                            maxLines = 1
-                        )
+                    onClick = {
+                        countryDropdownExpanded = false
+                        onQuickSelectCountry("")
                     }
                 )
+
+                HorizontalDivider(color = SwiftTheme.colors.cardBorder.copy(alpha = 0.6f))
+
+                if (sortedCountries.isEmpty()) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (uiState.isLoadingCountries) {
+                                    "Loading live country servers..."
+                                } else {
+                                    "Tap to load country list..."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        onClick = {
+                            countryDropdownExpanded = false
+                            onServerClick()
+                        }
+                    )
+                } else {
+                    sortedCountries.forEach { group ->
+                        val flag = countryCodeToFlag(group.countryCode)
+                        val selected = uiState.selectedCountryCode == group.countryCode
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(text = flag, fontSize = 18.sp)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Column {
+                                            Text(
+                                                text = group.countryName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "Max ${group.bestSpeedMbps} Mbps • ${group.serverCount} relays",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            Icons.Filled.CheckCircle,
+                                            contentDescription = "Active",
+                                            tint = SwiftTheme.colors.success,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    } else if (group.bestPingMs != null) {
+                                        Text(
+                                            text = "${group.bestPingMs}ms",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            },
+                            onClick = {
+                                countryDropdownExpanded = false
+                                onQuickSelectCountry(group.countryCode)
+                            }
+                        )
+                    }
+                    HorizontalDivider(color = SwiftTheme.colors.cardBorder.copy(alpha = 0.6f))
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "Search / All Countries (${sortedCountries.size}) →",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        onClick = {
+                            countryDropdownExpanded = false
+                            onServerClick()
+                        }
+                    )
+                }
             }
         }
 

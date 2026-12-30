@@ -375,7 +375,7 @@ fun SpeedTestScreen(
             if (uiState.speedHistory.isEmpty()) {
                 Spacer(modifier = Modifier.height(RssSpacing.xs))
                 Text(
-                    text = "No speed tests recorded yet. Run a real Cloudflare benchmark above.",
+                    text = "No speed tests recorded yet. Run a real benchmark above.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
