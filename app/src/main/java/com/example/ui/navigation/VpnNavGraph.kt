@@ -8,6 +8,7 @@ import android.net.VpnService
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -276,6 +277,7 @@ fun VpnNavGraph(
                 .padding(innerPadding)
         ) {
             composable(Screen.Connect.route) {
+                val systemDark = isSystemInDarkTheme()
                 ConnectionScreen(
                     uiState = uiState,
                     onConnectClick = { requestVpnPermissionsAndRun(onConnectClick) },
@@ -300,6 +302,14 @@ fun VpnNavGraph(
                         }
                     },
                     onRefreshIpClick = onRefreshIp,
+                    onToggleTheme = {
+                        val currentlyDark = when (uiState.themeMode) {
+                            ThemeMode.DARK -> true
+                            ThemeMode.LIGHT -> false
+                            ThemeMode.SYSTEM -> systemDark
+                        }
+                        onThemeModeChanged(if (currentlyDark) ThemeMode.LIGHT else ThemeMode.DARK)
+                    },
                     onShowMessage = ::showMessage
                 )
             }

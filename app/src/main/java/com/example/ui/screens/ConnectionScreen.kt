@@ -41,9 +41,11 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Timer
@@ -86,6 +88,8 @@ import com.example.ui.rsskit.RssSpacing
 import com.example.ui.rsskit.RssStatusBadge
 import com.example.ui.rsskit.RssTonalButton
 import com.example.ui.rsskit.RssTone
+import androidx.compose.foundation.isSystemInDarkTheme
+import com.example.model.ThemeMode
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.SwiftTheme
 import com.example.viewmodel.VpnUiState
@@ -100,8 +104,14 @@ fun ConnectionScreen(
     onServerClick: () -> Unit,
     onSpeedTestClick: () -> Unit,
     onRefreshIpClick: () -> Unit,
+    onToggleTheme: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
+    val isDarkActive = when (uiState.themeMode) {
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
     val isConnected = uiState.connectionState == ConnectionState.CONNECTED
     val isConnecting = uiState.connectionState == ConnectionState.CONNECTING
     val isDisconnecting = uiState.connectionState == ConnectionState.DISCONNECTING
@@ -172,21 +182,34 @@ fun ConnectionScreen(
                 }
             }
 
-            RssStatusBadge(
-                label = when (uiState.connectionState) {
-                    ConnectionState.CONNECTED -> "Protected"
-                    ConnectionState.CONNECTING -> "Handshake"
-                    ConnectionState.DISCONNECTING -> "Closing"
-                    ConnectionState.DISCONNECTED -> if (uiState.isVpnTransportActive) "External VPN" else "Direct"
-                },
-                tone = when (uiState.connectionState) {
-                    ConnectionState.CONNECTED -> RssTone.SUCCESS
-                    ConnectionState.CONNECTING -> RssTone.PRIMARY
-                    ConnectionState.DISCONNECTING -> RssTone.WARNING
-                    ConnectionState.DISCONNECTED -> if (uiState.isVpnTransportActive) RssTone.SUCCESS else RssTone.NEUTRAL
-                },
-                modifier = Modifier.testTag("status_badge")
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onToggleTheme,
+                    modifier = Modifier.testTag("appearance_toggle_button")
+                ) {
+                    Icon(
+                        imageVector = if (isDarkActive) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                        contentDescription = if (isDarkActive) "Switch to light theme" else "Switch to dark theme",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                RssStatusBadge(
+                    label = when (uiState.connectionState) {
+                        ConnectionState.CONNECTED -> "Protected"
+                        ConnectionState.CONNECTING -> "Handshake"
+                        ConnectionState.DISCONNECTING -> "Closing"
+                        ConnectionState.DISCONNECTED -> if (uiState.isVpnTransportActive) "External VPN" else "Direct"
+                    },
+                    tone = when (uiState.connectionState) {
+                        ConnectionState.CONNECTED -> RssTone.SUCCESS
+                        ConnectionState.CONNECTING -> RssTone.PRIMARY
+                        ConnectionState.DISCONNECTING -> RssTone.WARNING
+                        ConnectionState.DISCONNECTED -> if (uiState.isVpnTransportActive) RssTone.SUCCESS else RssTone.NEUTRAL
+                    },
+                    modifier = Modifier.testTag("status_badge")
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(RssSpacing.sm))

@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -18,9 +19,11 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CallSplit
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Security
@@ -120,7 +123,61 @@ fun SettingsScreen(
             contentPadding = PaddingValues(horizontal = RssSpacing.md, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            item { RssSectionHeader("Tunnel Engine") }
+            item { RssSectionHeader("Appearance") }
+
+            item {
+                val isDarkActive = when (uiState.themeMode) {
+                    ThemeMode.DARK -> true
+                    ThemeMode.LIGHT -> false
+                    ThemeMode.SYSTEM -> isSystemInDarkTheme()
+                }
+                RssCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            RssIconBadge(
+                                icon = if (isDarkActive) Icons.Outlined.DarkMode else Icons.Outlined.LightMode,
+                                tone = RssTone.PRIMARY
+                            )
+                            Spacer(modifier = Modifier.width(RssSpacing.sm))
+                            Column {
+                                Text("Dark Mode", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "Current: ${uiState.themeMode.label}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = isDarkActive,
+                            onCheckedChange = { checked ->
+                                onThemeModeChanged(if (checked) ThemeMode.DARK else ThemeMode.LIGHT)
+                            },
+                            modifier = Modifier.testTag("appearance_switch")
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(RssSpacing.xs)) {
+                        ThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = uiState.themeMode == mode,
+                                onClick = { onThemeModeChanged(mode) },
+                                label = { Text(mode.label) },
+                                modifier = Modifier.testTag("theme_chip_${mode.name}")
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(RssSpacing.xxs))
+                RssSectionHeader("Tunnel Engine")
+            }
 
             item {
                 RssActionRow(
@@ -416,27 +473,6 @@ fun SettingsScreen(
                     onClick = onOpenRssKit,
                     testTag = "open_rss_kit_card"
                 )
-            }
-
-            item {
-                RssCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RssIconBadge(Icons.Outlined.Palette)
-                        Spacer(modifier = Modifier.width(RssSpacing.sm))
-                        Text("App Theme", style = MaterialTheme.typography.titleSmall)
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(RssSpacing.xs)) {
-                        ThemeMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = uiState.themeMode == mode,
-                                onClick = { onThemeModeChanged(mode) },
-                                label = { Text(mode.label) },
-                                modifier = Modifier.testTag("theme_chip_${mode.name}")
-                            )
-                        }
-                    }
-                }
             }
 
             item {
