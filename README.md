@@ -82,3 +82,6 @@ chmod +x ./gradlew
 ```
 
 The debug APK is generated at `app/build/outputs/apk/debug/`.
+
+
+CI uses the Android SDK preinstalled on GitHub-hosted Ubuntu runners.
