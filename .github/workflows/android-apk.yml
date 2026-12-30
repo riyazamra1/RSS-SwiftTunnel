@@ -35,6 +35,18 @@ jobs:
         with:
           cache-provider: basic
 
+      # This project explicitly points debugConfig at the root debug.keystore.
+      # Generate a disposable Android debug keystore for the CI build.
+      - name: Generate debug keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
       - name: Build APK
         run: |
           chmod +x ./gradlew
