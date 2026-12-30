@@ -16,4 +16,11 @@
 local.properties
 .env
 debug.keystore
+debug.keystore.base64
+*.keystore
+*.jks
+.build-outputs/
+*.apk
+*.aab
 .android-preview/
+**/build/
