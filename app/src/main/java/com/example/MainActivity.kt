@@ -69,6 +69,8 @@ class MainActivity : ComponentActivity() {
                         onDismissUpdateDialog = viewModel::dismissUpdateDialog,
                         onSkipUpdateVersion = viewModel::skipUpdateVersion,
                         onStartDownload = viewModel::startDownloadUpdate,
+                        onInstallDownload = viewModel::installDownloadedUpdate,
+                        onOpenDownloads = viewModel::openDownloadsFolder,
                         onCancelDownload = viewModel::cancelDownload,
                         onOpenDownloadDetails = { viewModel.setShowDownloadDetailsDialog(true) },
                         onDismissDownloadDetails = { viewModel.setShowDownloadDetailsDialog(false) },

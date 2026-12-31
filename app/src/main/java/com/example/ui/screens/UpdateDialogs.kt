@@ -165,9 +165,14 @@ fun DownloadDetailsDialog(
     speedBytesPerSec: Long,
     etaSeconds: Long,
     downloadFilePath: String?,
+    downloadErrorMessage: String? = null,
+    onInstallUpdate: () -> Unit = {},
+    onOpenDownloads: () -> Unit = {},
+    onRetryDownload: () -> Unit = {},
     onCancelDownload: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val hasError = !isDownloading && !downloadErrorMessage.isNullOrBlank()
     val downloadedMb = downloadedBytes / 1_048_576.0
     val totalMb = if (totalBytes > 0L) totalBytes / 1_048_576.0 else (release?.apkSizeBytes ?: 0L) / 1_048_576.0
     val remainMb = (totalMb - downloadedMb).coerceAtLeast(0.0)
@@ -192,12 +197,24 @@ fun DownloadDetailsDialog(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (isDownloading) "Downloading Update..." else "Download Complete",
+                    text = when {
+                        isDownloading -> "Downloading Update..."
+                        hasError -> "Download Failed"
+                        else -> "Ready to Install"
+                    },
                     style = MaterialTheme.typography.titleLarge
                 )
                 RssStatusBadge(
-                    label = if (isDownloading) "${(progress * 100).toInt()}%" else "Ready",
-                    tone = if (isDownloading) RssTone.PRIMARY else RssTone.SUCCESS
+                    label = when {
+                        isDownloading -> "${(progress * 100).toInt()}%"
+                        hasError -> "Error"
+                        else -> "Ready"
+                    },
+                    tone = when {
+                        isDownloading -> RssTone.PRIMARY
+                        hasError -> RssTone.ERROR
+                        else -> RssTone.SUCCESS
+                    }
                 )
             }
         },
@@ -223,6 +240,22 @@ fun DownloadDetailsDialog(
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
+                }
+
+                if (hasError) {
+                    Surface(
+                        shape = RssShapes.tile,
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                        border = BorderStroke(RssSizes.borderThin, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = downloadErrorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(RssSpacing.sm)
+                        )
+                    }
                 }
 
                 Surface(
@@ -290,10 +323,10 @@ fun DownloadDetailsDialog(
                 }
 
                 Text(
-                    text = if (isDownloading) {
-                        "Download continues in background even if app is closed. You will receive a notification when finished."
-                    } else {
-                        "Download finished successfully. Tap notification or install to update in-place."
+                    text = when {
+                        isDownloading -> "Download continues in background even if app is closed. Saved cleanly to your Downloads folder."
+                        hasError -> "Please retry the download. Make sure you have a stable connection and enough storage."
+                        else -> "Verified APK saved to Downloads. If Android reports a package conflict, uninstall the old build once and then install this update."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -301,26 +334,60 @@ fun DownloadDetailsDialog(
             }
         },
         confirmButton = {
-            if (isDownloading) {
-                OutlinedButton(
-                    onClick = onCancelDownload,
-                    modifier = Modifier.testTag("cancel_download_button")
-                ) {
-                    Text("Cancel Download")
+            when {
+                isDownloading -> {
+                    OutlinedButton(
+                        onClick = onCancelDownload,
+                        modifier = Modifier.testTag("cancel_download_button")
+                    ) {
+                        Text("Cancel Download")
+                    }
                 }
-            } else {
-                Button(
-                    onClick = onDismiss,
-                    modifier = Modifier.testTag("close_download_dialog_button")
-                ) {
-                    Text("Done")
+                hasError -> {
+                    Button(
+                        onClick = onRetryDownload,
+                        modifier = Modifier.testTag("retry_download_button")
+                    ) {
+                        Text("Retry")
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = onInstallUpdate,
+                        modifier = Modifier.testTag("install_update_button")
+                    ) {
+                        Text("Install Update")
+                    }
                 }
             }
         },
         dismissButton = {
-            if (isDownloading) {
-                TextButton(onClick = onDismiss) {
-                    Text("Run in Background")
+            when {
+                isDownloading -> {
+                    TextButton(onClick = onDismiss) {
+                        Text("Run in Background")
+                    }
+                }
+                hasError -> {
+                    TextButton(onClick = onDismiss) {
+                        Text("Close")
+                    }
+                }
+                else -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(
+                            onClick = onOpenDownloads,
+                            modifier = Modifier.testTag("open_downloads_button")
+                        ) {
+                            Text("Downloads")
+                        }
+                        TextButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("close_download_dialog_button")
+                        ) {
+                            Text("Later")
+                        }
+                    }
                 }
             }
         }

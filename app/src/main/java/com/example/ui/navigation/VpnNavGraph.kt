@@ -127,6 +127,8 @@ fun VpnNavGraph(
     onDismissUpdateDialog: () -> Unit,
     onSkipUpdateVersion: (String) -> Unit,
     onStartDownload: (GitHubReleaseInfo) -> Unit,
+    onInstallDownload: () -> Unit,
+    onOpenDownloads: () -> Unit,
     onCancelDownload: () -> Unit,
     onOpenDownloadDetails: () -> Unit,
     onDismissDownloadDetails: () -> Unit,
@@ -467,6 +469,12 @@ fun VpnNavGraph(
             speedBytesPerSec = uiState.update.downloadSpeedBytesPerSec,
             etaSeconds = uiState.update.downloadEtaSeconds,
             downloadFilePath = uiState.update.downloadFilePath,
+            downloadErrorMessage = uiState.update.downloadErrorMessage,
+            onInstallUpdate = onInstallDownload,
+            onOpenDownloads = onOpenDownloads,
+            onRetryDownload = {
+                uiState.update.availableRelease?.let(onStartDownload)
+            },
             onCancelDownload = onCancelDownload,
             onDismiss = onDismissDownloadDetails
         )

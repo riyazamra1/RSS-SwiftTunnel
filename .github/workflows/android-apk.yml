@@ -35,17 +35,38 @@ jobs:
         with:
           cache-provider: basic
 
-      # This project explicitly points debugConfig at the root debug.keystore.
-      # Generate a disposable Android debug keystore for the CI build.
-      - name: Generate debug keystore
+      # Reuse a stable keystore so updates can install over previous builds without
+      # "App not installed as package conflicts with an existing package."
+      # Set the DEBUG_KEYSTORE_BASE64 repository secret for permanent cross-run signing.
+      - name: Restore cached debug keystore
+        id: cache-keystore
+        if: ${{ env.HAS_KEYSTORE_SECRET != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: debug.keystore
+          key: swifttunnel-debug-keystore-v1
+        env:
+          HAS_KEYSTORE_SECRET: ${{ secrets.DEBUG_KEYSTORE_BASE64 != '' }}
+
+      - name: Prepare debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+            echo "Using DEBUG_KEYSTORE_BASE64 secret."
+          elif [ -f debug.keystore ]; then
+            echo "Reusing existing/cached debug.keystore."
+          else
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated initial debug.keystore (will be cached)."
+          fi
 
       - name: Build APK
         env:

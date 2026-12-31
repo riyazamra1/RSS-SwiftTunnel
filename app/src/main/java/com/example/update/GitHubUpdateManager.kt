@@ -126,6 +126,8 @@ object GitHubUpdateManager {
                     var apkName: String? = null
                     var apkUrl: String? = null
                     var apkSize = 0L
+                    var bestScore = -1
+                    val abis = android.os.Build.SUPPORTED_ABIS.map { it.lowercase() }
                     val assets = obj.optJSONArray("assets")
                     if (assets != null) {
                         for (i in 0 until assets.length()) {
@@ -134,10 +136,20 @@ object GitHubUpdateManager {
                             if (name.endsWith(".apk", ignoreCase = true)) {
                                 val dl = a.optString("browser_download_url")
                                 if (isSafeGitHubUrl(dl)) {
-                                    apkName = name
-                                    apkUrl = dl
-                                    apkSize = a.optLong("size", 0L)
-                                    break
+                                    val lower = name.lowercase()
+                                    val score = when {
+                                        lower.contains("universal") -> 10
+                                        abis.any { abi -> lower.contains(abi) } -> 8
+                                        !lower.contains("armeabi") && !lower.contains("arm64") &&
+                                            !lower.contains("x86") -> 6
+                                        else -> 2
+                                    }
+                                    if (score > bestScore) {
+                                        bestScore = score
+                                        apkName = name
+                                        apkUrl = dl
+                                        apkSize = a.optLong("size", 0L)
+                                    }
                                 }
                             }
                         }
