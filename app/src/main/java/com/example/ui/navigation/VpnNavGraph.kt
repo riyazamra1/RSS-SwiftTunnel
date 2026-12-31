@@ -49,6 +49,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.model.AppColorPalette
 import com.example.model.DnsPreset
 import com.example.model.SplitTunnelApp
 import com.example.model.ThemeMode
@@ -117,6 +118,7 @@ fun VpnNavGraph(
     onSetAllAppsExcluded: (Boolean) -> Unit,
     onIpv6GuardChanged: (Boolean) -> Unit,
     onThemeModeChanged: (ThemeMode) -> Unit,
+    onColorPaletteChanged: (AppColorPalette) -> Unit,
     onRegenerateKeyPair: () -> Unit,
     onClearSessionLogs: () -> Unit,
     onToggleAutoCheckUpdates: (Boolean) -> Unit,
@@ -394,6 +396,7 @@ fun VpnNavGraph(
                     onSetAllAppsExcluded = onSetAllAppsExcluded,
                     onIpv6GuardChanged = onIpv6GuardChanged,
                     onThemeModeChanged = onThemeModeChanged,
+                    onColorPaletteChanged = onColorPaletteChanged,
                     onRegenerateKeyPair = onRegenerateKeyPair,
                     onClearSessionLogs = onClearSessionLogs,
                     onToggleAutoCheckUpdates = onToggleAutoCheckUpdates,
@@ -411,7 +414,9 @@ fun VpnNavGraph(
             composable(Screen.RssKit.route) {
                 RssKitScreen(
                     themeMode = uiState.themeMode,
+                    colorPalette = uiState.colorPalette,
                     onThemeModeChanged = onThemeModeChanged,
+                    onColorPaletteChanged = onColorPaletteChanged,
                     onBack = { navController.popBackStack() },
                     onShowMessage = ::showMessage
                 )

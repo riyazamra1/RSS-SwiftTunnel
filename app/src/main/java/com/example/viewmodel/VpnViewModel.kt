@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.data.VpnPreferencesRepository
+import com.example.model.AppColorPalette
 import com.example.model.ConnectionState
 import com.example.model.CountryLocationGroup
 import com.example.model.DnsPreset
@@ -121,6 +122,7 @@ data class VpnUiState(
     val adBlockerEnabled: Boolean = true,
     val ipv6LeakGuardEnabled: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val colorPalette: AppColorPalette = AppColorPalette.CYAN,
     val downloadSpeedMbps: Double = 0.0,
     val uploadSpeedMbps: Double = 0.0,
     val peakDownloadMbps: Double = 0.0,
@@ -239,6 +241,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         adBlockerEnabled = saved.adBlockerEnabled,
                         ipv6LeakGuardEnabled = saved.ipv6LeakGuardEnabled,
                         themeMode = saved.themeMode,
+                        colorPalette = saved.colorPalette,
                         favoriteProfileIds = saved.favoriteProfileIds,
                         excludedApps = saved.excludedApps,
                         keyPair = keyPair,
@@ -250,11 +253,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                             autoCheckEnabled = saved.autoCheckUpdates,
                             skippedTag = saved.skippedUpdateTag,
                             lastCheckedLabel = saved.lastUpdateCheckLabel,
-                            statusMessage = if (autoRepoSlug.isBlank()) {
-                                "Auto-configured when built via GitHub Actions"
-                            } else {
-                                "Linked to $autoRepoSlug"
-                            }
+                            statusMessage = "Ready to check for updates"
                         )
                     )
                 }
@@ -1215,6 +1214,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.setThemeMode(mode) }
     }
 
+    fun setColorPalette(palette: AppColorPalette) {
+        _uiState.update { it.copy(colorPalette = palette) }
+        viewModelScope.launch { repo.setColorPalette(palette) }
+    }
+
     fun toggleAppExclusion(packageName: String) {
         val updated = _uiState.value.excludedApps.toMutableSet().apply {
             if (!add(packageName)) remove(packageName)
@@ -1308,7 +1312,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         _uiState.update {
-            it.copy(update = it.update.copy(isChecking = true, statusMessage = "Checking GitHub Releases ($slug)..."))
+            it.copy(update = it.update.copy(isChecking = true, statusMessage = "Checking for updates..."))
         }
 
         viewModelScope.launch {

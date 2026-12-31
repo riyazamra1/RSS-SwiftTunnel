@@ -50,10 +50,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.model.AppColorPalette
 import com.example.model.DnsPreset
 import com.example.model.SplitTunnelApp
 import com.example.model.ThemeMode
 import com.example.model.VpnProtocol
+import com.example.ui.components.ColorPaletteSelector
 import com.example.ui.rsskit.RssActionRow
 import com.example.ui.rsskit.RssBrandMark
 import com.example.ui.rsskit.RssCard
@@ -82,6 +84,7 @@ fun SettingsScreen(
     onSetAllAppsExcluded: (Boolean) -> Unit,
     onIpv6GuardChanged: (Boolean) -> Unit,
     onThemeModeChanged: (ThemeMode) -> Unit,
+    onColorPaletteChanged: (AppColorPalette) -> Unit,
     onRegenerateKeyPair: () -> Unit,
     onClearSessionLogs: () -> Unit,
     onToggleAutoCheckUpdates: (Boolean) -> Unit,
@@ -117,11 +120,13 @@ fun SettingsScreen(
         Spacer(modifier = Modifier.height(RssSpacing.sm))
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("settings_list"),
             contentPadding = PaddingValues(horizontal = RssSpacing.md, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            item { RssSectionHeader("Appearance") }
+            item { RssSectionHeader("Theme & Appearance") }
 
             item {
                 val isDarkActive = when (uiState.themeMode) {
@@ -169,6 +174,11 @@ fun SettingsScreen(
                             )
                         }
                     }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    ColorPaletteSelector(
+                        selectedPalette = uiState.colorPalette,
+                        onPaletteSelected = onColorPaletteChanged
+                    )
                 }
             }
 
@@ -376,7 +386,7 @@ fun SettingsScreen(
 
             item {
                 Spacer(modifier = Modifier.height(RssSpacing.xxs))
-                RssSectionHeader("App Updates (GitHub Releases)")
+                RssSectionHeader("App Updates")
             }
 
             if (uiState.update.availableRelease != null) {
@@ -398,11 +408,7 @@ fun SettingsScreen(
                 RssToggleRow(
                     icon = Icons.Outlined.SystemUpdate,
                     title = "Auto-Check on Launch",
-                    subtitle = if (uiState.update.repoSlug.isNotBlank()) {
-                        "Auto-linked to ${uiState.update.repoSlug} (v${BuildConfig.VERSION_NAME})"
-                    } else {
-                        "Auto-links to your GitHub Releases when built via CI (v${BuildConfig.VERSION_NAME})"
-                    },
+                    subtitle = "App version ${BuildConfig.VERSION_NAME} • Automatically checks for updates",
                     checked = uiState.update.autoCheckEnabled,
                     onCheckedChange = onToggleAutoCheckUpdates,
                     tone = RssTone.PRIMARY,
@@ -444,7 +450,7 @@ fun SettingsScreen(
 
             item {
                 Spacer(modifier = Modifier.height(RssSpacing.xxs))
-                RssSectionHeader("RSS Kit & Appearance")
+                RssSectionHeader("Design System")
             }
 
             item {

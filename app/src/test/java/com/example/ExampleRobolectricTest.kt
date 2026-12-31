@@ -2,10 +2,12 @@ package com.example
 
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -36,6 +38,9 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("nav_item_speedtest").performClick()
         composeRule.onNodeWithTag("start_speed_test_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("nav_item_settings").performClick()
+        composeRule.onNodeWithTag("appearance_switch").assertIsDisplayed()
+        composeRule.onNodeWithTag("palette_swatch_EMERALD").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("protocol_selector_card"))
         composeRule.onNodeWithTag("protocol_selector_card").assertIsDisplayed()
     }
 }

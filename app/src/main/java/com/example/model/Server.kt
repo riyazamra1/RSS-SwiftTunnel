@@ -169,6 +169,19 @@ enum class ThemeMode(val label: String) {
     SYSTEM("System")
 }
 
+enum class AppColorPalette(
+    val label: String,
+    val subtitle: String,
+    val previewHex: Long
+) {
+    CYAN("Electric Cyan", "Cyber obsidian & cyan", 0xFF00E5FF),
+    EMERALD("Emerald Pulse", "Forest mint & deep teal", 0xFF00E676),
+    VIOLET("Nebula Violet", "Indigo & electric purple", 0xFFA370FF),
+    AMBER("Solar Amber", "Warm obsidian & gold", 0xFFFFB74D),
+    CRIMSON("Crimson Blade", "Ruby stealth accent", 0xFFFF5277),
+    OCEAN("Royal Ocean", "Cobalt & sapphire glow", 0xFF4C8DFF)
+}
+
 enum class ConnectionState {
     DISCONNECTED,
     CONNECTING,

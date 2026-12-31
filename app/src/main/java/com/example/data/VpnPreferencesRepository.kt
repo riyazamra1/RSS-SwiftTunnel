@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AppColorPalette
 import com.example.model.DnsPreset
 import com.example.model.SessionLogItem
 import com.example.model.SpeedTestRecord
@@ -40,6 +41,7 @@ data class PersistedVpnSettings(
     val adBlockerEnabled: Boolean = true,
     val ipv6LeakGuardEnabled: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val colorPalette: AppColorPalette = AppColorPalette.CYAN,
     val favoriteProfileIds: Set<String> = emptySet(),
     val excludedApps: Set<String> = emptySet(),
     val keyPair: WireGuardKeyPair? = null,
@@ -68,6 +70,7 @@ class VpnPreferencesRepository(private val context: Context) {
         val AD_BLOCKER = booleanPreferencesKey("ad_blocker")
         val IPV6_GUARD = booleanPreferencesKey("ipv6_guard")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val COLOR_PALETTE = stringPreferencesKey("color_palette")
         val FAVORITE_PROFILES = stringSetPreferencesKey("favorite_profiles")
         val EXCLUDED_APPS = stringSetPreferencesKey("excluded_apps")
         val WG_PUBLIC_KEY = stringPreferencesKey("wg_public_key")
@@ -110,6 +113,9 @@ class VpnPreferencesRepository(private val context: Context) {
             themeMode = prefs[Keys.THEME_MODE]?.let { name ->
                 ThemeMode.entries.firstOrNull { it.name == name }
             } ?: ThemeMode.DARK,
+            colorPalette = prefs[Keys.COLOR_PALETTE]?.let { name ->
+                AppColorPalette.entries.firstOrNull { it.name == name }
+            } ?: AppColorPalette.CYAN,
             favoriteProfileIds = prefs[Keys.FAVORITE_PROFILES] ?: emptySet(),
             excludedApps = prefs[Keys.EXCLUDED_APPS] ?: emptySet(),
             keyPair = keyPair,
@@ -196,6 +202,10 @@ class VpnPreferencesRepository(private val context: Context) {
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.vpnDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setColorPalette(palette: AppColorPalette) {
+        context.vpnDataStore.edit { it[Keys.COLOR_PALETTE] = palette.name }
     }
 
     suspend fun setFavoriteProfiles(ids: Set<String>) {

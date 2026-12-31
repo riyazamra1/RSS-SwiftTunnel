@@ -23,7 +23,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-            MyApplicationTheme(themeMode = uiState.themeMode) {
+            MyApplicationTheme(
+                themeMode = uiState.themeMode,
+                colorPalette = uiState.colorPalette
+            ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     VpnNavGraph(
                         uiState = uiState,
@@ -57,6 +60,7 @@ class MainActivity : ComponentActivity() {
                         onSetAllAppsExcluded = viewModel::setAllAppsExcluded,
                         onIpv6GuardChanged = viewModel::toggleIpv6LeakGuard,
                         onThemeModeChanged = viewModel::setThemeMode,
+                        onColorPaletteChanged = viewModel::setColorPalette,
                         onRegenerateKeyPair = viewModel::regenerateKeyPair,
                         onClearSessionLogs = viewModel::clearSessionLogs,
                         onToggleAutoCheckUpdates = viewModel::toggleAutoCheckUpdates,

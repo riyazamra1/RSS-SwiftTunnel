@@ -42,7 +42,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.model.AppColorPalette
 import com.example.model.ThemeMode
+import com.example.ui.components.ColorPaletteSelector
 import com.example.ui.rsskit.RssBrandMark
 import com.example.ui.rsskit.RssCard
 import com.example.ui.rsskit.RssGradientBar
@@ -61,7 +63,9 @@ import com.example.ui.theme.SwiftTheme
 @Composable
 fun RssKitScreen(
     themeMode: ThemeMode,
+    colorPalette: AppColorPalette,
     onThemeModeChanged: (ThemeMode) -> Unit,
+    onColorPaletteChanged: (AppColorPalette) -> Unit,
     onBack: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
@@ -155,9 +159,17 @@ fun RssKitScreen(
             }
 
             // Palette Swatches
-            item { RssSectionHeader("Color Palette", "Adaptive tokens") }
+            item { RssSectionHeader("Color Palette", "Tap to apply live") }
             item {
                 RssCard {
+                    ColorPaletteSelector(
+                        selectedPalette = colorPalette,
+                        onPaletteSelected = { selected ->
+                            onColorPaletteChanged(selected)
+                            onShowMessage("Palette set to ${selected.label}")
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(RssSpacing.sm))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(RssSpacing.xs)
@@ -281,12 +293,10 @@ fun RssKitScreen(
                             icon = Icons.Outlined.Palette,
                             tone = RssTone.SUCCESS,
                             onClick = {
-                                val next = when (themeMode) {
-                                    ThemeMode.DARK -> ThemeMode.LIGHT
-                                    ThemeMode.LIGHT -> ThemeMode.SYSTEM
-                                    ThemeMode.SYSTEM -> ThemeMode.DARK
-                                }
-                                onThemeModeChanged(next)
+                                val entries = AppColorPalette.entries
+                                val next = entries[(entries.indexOf(colorPalette) + 1) % entries.size]
+                                onColorPaletteChanged(next)
+                                onShowMessage("Palette set to ${next.label}")
                             },
                             modifier = Modifier.weight(1f)
                         )
