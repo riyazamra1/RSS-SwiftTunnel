@@ -43,24 +43,25 @@ fun countryCodeToFlag(code: String): String {
  * (e.g. "proton-nl-free" -> "NL" / "Netherlands"). Never fakes server routing.
  */
 fun detectCountryFromName(name: String): Pair<String, String> {
-    val n = name.lowercase()
+    val n = name.lowercase().trim()
     return when {
-        n.contains("warp") -> "Nearest Edge (Anycast)" to ""
-        n.contains("singapore") || Regex("\\bsg\\b|[-_]sg[-_0-9]|^sg").containsMatchIn(n) -> "Singapore" to "SG"
+        n.contains("auto") || n.contains("warp") || n.contains("anycast") ||
+            n.contains("smart edge") || n.contains("cloudflare") -> "Nearest Edge (Anycast)" to ""
+        n.contains("singapore") || Regex("\\bsg\\b|[-_]sg[-_0-9]|[-_]sg$").containsMatchIn(n) -> "Singapore" to "SG"
         n.contains("united states") || n.contains("usa") || n.contains("new york") || n.contains("dallas") ||
-            Regex("\\bus\\b|[-_]us[-_0-9]|^us").containsMatchIn(n) -> "United States" to "US"
-        n.contains("germany") || n.contains("frankfurt") || Regex("\\bde\\b|[-_]de[-_0-9]|^de").containsMatchIn(n) -> "Germany" to "DE"
-        n.contains("netherlands") || n.contains("amsterdam") || Regex("\\bnl\\b|[-_]nl[-_0-9]|^nl").containsMatchIn(n) -> "Netherlands" to "NL"
-        n.contains("japan") || n.contains("tokyo") || Regex("\\bjp\\b|[-_]jp[-_0-9]|^jp").containsMatchIn(n) -> "Japan" to "JP"
-        n.contains("united kingdom") || n.contains("london") || Regex("\\buk\\b|\\bgb\\b|[-_](uk|gb)[-_0-9]").containsMatchIn(n) -> "United Kingdom" to "GB"
-        n.contains("france") || n.contains("paris") || Regex("\\bfr\\b|[-_]fr[-_0-9]|^fr").containsMatchIn(n) -> "France" to "FR"
-        n.contains("canada") || n.contains("toronto") || Regex("\\bca\\b|[-_]ca[-_0-9]|^ca").containsMatchIn(n) -> "Canada" to "CA"
-        n.contains("poland") || n.contains("warsaw") || Regex("\\bpl\\b|[-_]pl[-_0-9]|^pl").containsMatchIn(n) -> "Poland" to "PL"
-        n.contains("romania") || Regex("\\bro\\b|[-_]ro[-_0-9]|^ro").containsMatchIn(n) -> "Romania" to "RO"
-        n.contains("switzerland") || n.contains("zurich") || Regex("\\bch\\b|[-_]ch[-_0-9]|^ch").containsMatchIn(n) -> "Switzerland" to "CH"
-        n.contains("india") || n.contains("mumbai") || Regex("\\bin\\b|[-_]in[-_0-9]|^in").containsMatchIn(n) -> "India" to "IN"
-        n.contains("australia") || n.contains("sydney") || Regex("\\bau\\b|[-_]au[-_0-9]|^au").containsMatchIn(n) -> "Australia" to "AU"
-        n.contains("uae") || n.contains("dubai") || Regex("\\bae\\b|[-_]ae[-_0-9]|^ae").containsMatchIn(n) -> "UAE" to "AE"
+            Regex("\\bus\\b|[-_]us[-_0-9]|[-_]us$").containsMatchIn(n) -> "United States" to "US"
+        n.contains("germany") || n.contains("frankfurt") || Regex("\\bde\\b|[-_]de[-_0-9]|[-_]de$").containsMatchIn(n) -> "Germany" to "DE"
+        n.contains("netherlands") || n.contains("amsterdam") || Regex("\\bnl\\b|[-_]nl[-_0-9]|[-_]nl$").containsMatchIn(n) -> "Netherlands" to "NL"
+        n.contains("japan") || n.contains("tokyo") || Regex("\\bjp\\b|[-_]jp[-_0-9]|[-_]jp$").containsMatchIn(n) -> "Japan" to "JP"
+        n.contains("united kingdom") || n.contains("london") || Regex("\\buk\\b|\\bgb\\b|[-_](uk|gb)[-_0-9]|[-_](uk|gb)$").containsMatchIn(n) -> "United Kingdom" to "GB"
+        n.contains("france") || n.contains("paris") || Regex("\\bfr\\b|[-_]fr[-_0-9]|[-_]fr$").containsMatchIn(n) -> "France" to "FR"
+        n.contains("canada") || n.contains("toronto") || Regex("\\bca\\b|[-_]ca[-_0-9]|[-_]ca$").containsMatchIn(n) -> "Canada" to "CA"
+        n.contains("poland") || n.contains("warsaw") || Regex("\\bpl\\b|[-_]pl[-_0-9]|[-_]pl$").containsMatchIn(n) -> "Poland" to "PL"
+        n.contains("romania") || Regex("\\bro\\b|[-_]ro[-_0-9]|[-_]ro$").containsMatchIn(n) -> "Romania" to "RO"
+        n.contains("switzerland") || n.contains("zurich") || Regex("\\bch\\b|[-_]ch[-_0-9]|[-_]ch$").containsMatchIn(n) -> "Switzerland" to "CH"
+        n.contains("india") || n.contains("mumbai") || Regex("\\bin\\b|[-_]in[-_0-9]|[-_]in$").containsMatchIn(n) -> "India" to "IN"
+        n.contains("australia") || n.contains("sydney") || Regex("\\bau\\b|[-_]au[-_0-9]|[-_]au$").containsMatchIn(n) -> "Australia" to "AU"
+        n.contains("uae") || n.contains("dubai") || Regex("\\bae\\b|[-_]ae[-_0-9]|[-_]ae$").containsMatchIn(n) -> "UAE" to "AE"
         else -> "" to ""
     }
 }

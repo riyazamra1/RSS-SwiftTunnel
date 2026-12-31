@@ -282,11 +282,24 @@ class VpnPreferencesRepository(private val context: Context) {
             buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
+                    val pName = o.getString("name")
+                    val pEndpoint = o.getString("endpoint")
+                    var cLabel = o.optString("countryLabel", "")
+                    var cCode = o.optString("countryCode", "")
+
+                    if (pName.contains("auto", ignoreCase = true) ||
+                        pName.contains("warp", ignoreCase = true) ||
+                        pEndpoint.contains("cloudflareclient.com", ignoreCase = true)
+                    ) {
+                        cLabel = "Nearest Edge (Anycast)"
+                        cCode = ""
+                    }
+
                     add(
                         WireGuardProfile(
                             id = o.getString("id"),
-                            name = o.getString("name"),
-                            endpoint = o.getString("endpoint"),
+                            name = pName,
+                            endpoint = pEndpoint,
                             publicKey = o.getString("publicKey"),
                             privateKey = o.getString("privateKey"),
                             address = o.optString("address", "10.0.0.2/32"),
@@ -296,8 +309,8 @@ class VpnPreferencesRepository(private val context: Context) {
                             presharedKey = o.optString("presharedKey", ""),
                             persistentKeepalive = o.optInt("persistentKeepalive", 25),
                             rawConfig = o.optString("rawConfig", ""),
-                            countryLabel = o.optString("countryLabel", ""),
-                            countryCode = o.optString("countryCode", "")
+                            countryLabel = cLabel,
+                            countryCode = cCode
                         )
                     )
                 }

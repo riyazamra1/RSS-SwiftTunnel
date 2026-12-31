@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import kotlin.math.roundToInt
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -164,7 +165,8 @@ fun ConnectionScreen(
     val locationFlag = if (isCountryMode) {
         countryCodeToFlag(uiState.selectedCountryCode)
     } else {
-        countryCodeToFlag(inferredProfileCountry?.second.orEmpty())
+        val code = inferredProfileCountry?.second.orEmpty()
+        if (code.isBlank()) "⚡" else countryCodeToFlag(code)
     }
     val locationTitle = uiState.activeLocationDisplayName
     val locationSubtitle = when {
@@ -172,10 +174,10 @@ fun ConnectionScreen(
             "Max Speed • ${activeCountryGroup.bestSpeedMbps} Mbps (${activeCountryGroup.serverCount} relays)"
         isCountryMode ->
             "Country VPN • Always Max Speed"
-        profile == null -> "Auto Fastest • Smart edge routing"
+        profile == null -> "Nearest Edge • Smart local routing"
         inferredProfileCountry?.first?.isNotBlank() == true -> {
             if (inferredProfileCountry.first.contains("Anycast", ignoreCase = true)) {
-                "Auto Fastest • Smart edge routing"
+                "Nearest Edge • Smart local routing"
             } else {
                 "${inferredProfileCountry.first} • ${profile.endpoint}"
             }
@@ -549,7 +551,13 @@ fun ConnectionScreen(
         ) { (state, phase) ->
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = if (state == ConnectionState.CONNECTED) formatDuration(uiState.connectedTimeSeconds) else phase,
+                    text = if (state == ConnectionState.CONNECTED) {
+                        formatDuration(uiState.connectedTimeSeconds)
+                    } else if (uiState.connectedTimeSeconds > 0) {
+                        "Last Session: ${formatDuration(uiState.connectedTimeSeconds)} • ${(uiState.dataTransferredMb * 10.0).roundToInt() / 10.0} MB"
+                    } else {
+                        phase
+                    },
                     style = if (state == ConnectionState.CONNECTED) {
                         MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMonoFamily)
                     } else {

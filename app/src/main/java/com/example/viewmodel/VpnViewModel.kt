@@ -1556,3 +1556,4 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         else String.format(Locale.US, "%02dm %02ds", m, s)
     }
 }
+

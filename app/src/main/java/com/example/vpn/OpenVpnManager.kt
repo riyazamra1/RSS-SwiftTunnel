@@ -109,9 +109,25 @@ class OpenVpnManager private constructor(context: Context) {
 
                 handle.api.connect(VpnConfig(server.ovpnConfig), "user_country_select")
 
+                val startTime = System.currentTimeMillis()
+                var sawConnecting = false
                 val terminal = withTimeoutOrNull(timeoutMs) {
                     handle.api.observeState().first { st ->
-                        st.status == VpnState.Status.CONNECTED || st.status == VpnState.Status.DISCONNECTED
+                        when (st.status) {
+                            VpnState.Status.CONNECTING_IPC,
+                            VpnState.Status.CONNECTING -> {
+                                sawConnecting = true
+                                false
+                            }
+                            VpnState.Status.CONNECTED -> true
+                            VpnState.Status.DISCONNECTED -> {
+                                // Ignore stale pre-connect DISCONNECTED state.
+                                // Only accept DISCONNECTED if the service actually entered connecting state,
+                                // or if 4.5 seconds passed without starting.
+                                sawConnecting || (System.currentTimeMillis() - startTime > 4500L)
+                            }
+                            VpnState.Status.DISCONNECTING -> false
+                        }
                     }
                 }
 
@@ -124,6 +140,7 @@ class OpenVpnManager private constructor(context: Context) {
                 } else {
                     runCatching { handle.api.disconnect("handshake_timeout") }
                     _session.value = ActiveOpenVpnSession()
+                    TunnelKeepAliveService.stop(appContext)
                     val reason = if (terminal == null) {
                         "Server ${server.ip} timed out"
                     } else {
@@ -146,9 +163,11 @@ class OpenVpnManager private constructor(context: Context) {
                 handle.api.observeState().first { it.status == VpnState.Status.DISCONNECTED }
             }
             _session.value = ActiveOpenVpnSession()
+            TunnelKeepAliveService.stop(appContext)
             Result.success(Unit)
         } catch (e: Throwable) {
             _session.value = ActiveOpenVpnSession()
+            TunnelKeepAliveService.stop(appContext)
             Result.failure(e)
         }
     }

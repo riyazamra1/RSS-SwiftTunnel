@@ -202,6 +202,13 @@ object VpnGateRepository {
                 appendLine()
                 append("redirect-gateway def1")
             }
+            if (!filtered.contains("<auth-user-pass>")) {
+                appendLine()
+                appendLine("<auth-user-pass>")
+                appendLine("vpn")
+                appendLine("vpn")
+                append("</auth-user-pass>")
+            }
         }
     }
 
