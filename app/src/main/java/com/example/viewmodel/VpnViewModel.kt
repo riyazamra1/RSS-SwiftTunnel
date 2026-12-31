@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.Context
 import android.net.TrafficStats
 import android.net.Uri
 import android.os.Build
@@ -82,7 +83,16 @@ data class UpdateUiState(
         "Linked to ${BuildConfig.GITHUB_REPO_SLUG}"
     },
     val availableRelease: GitHubReleaseInfo? = null,
-    val showUpdateDialog: Boolean = false
+    val showUpdateDialog: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadId: Long = -1L,
+    val downloadProgress: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val downloadSpeedBytesPerSec: Long = 0L,
+    val downloadEtaSeconds: Long = 0L,
+    val downloadFilePath: String? = null,
+    val showDownloadDetailsDialog: Boolean = false
 )
 
 data class VpnUiState(
@@ -1371,6 +1381,171 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         viewModelScope.launch { repo.setSkippedUpdateTag(tag) }
+    }
+
+    fun cancelConnection() {
+        if (_uiState.value.connectionState != ConnectionState.CONNECTING) return
+        connectJob?.cancel()
+        disconnect()
+    }
+
+    fun startDownloadUpdate(release: GitHubReleaseInfo) {
+        val url = release.apkDownloadUrl ?: release.htmlUrl
+        if (url.isBlank()) return
+        val context = getApplication<Application>()
+        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as? android.app.DownloadManager
+        if (downloadManager == null) {
+            GitHubUpdateManager.openExternalUrl(context, url)
+            return
+        }
+
+        val destinationFile = java.io.File(
+            context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS),
+            release.apkName ?: "SwiftTunnel-${release.tagName}.apk"
+        )
+        if (destinationFile.exists()) destinationFile.delete()
+
+        val request = android.app.DownloadManager.Request(Uri.parse(url))
+            .setTitle("SwiftTunnel ${release.tagName}")
+            .setDescription("Downloading update (${release.apkName ?: "APK"})")
+            .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationUri(Uri.fromFile(destinationFile))
+            .setAllowedOverMetered(true)
+            .setAllowedOverRoaming(true)
+
+        val id = runCatching { downloadManager.enqueue(request) }.getOrNull() ?: -1L
+        if (id == -1L) {
+            GitHubUpdateManager.openExternalUrl(context, url)
+            return
+        }
+
+        _uiState.update { st ->
+            st.copy(
+                update = st.update.copy(
+                    isDownloading = true,
+                    downloadId = id,
+                    downloadProgress = 0.01f,
+                    totalBytes = release.apkSizeBytes,
+                    showUpdateDialog = false,
+                    showDownloadDetailsDialog = true,
+                    statusMessage = "Downloading update ${release.tagName}..."
+                ),
+                statusBannerMessage = "Started background download for ${release.tagName}"
+            )
+        }
+
+        startDownloadPollLoop(downloadManager, id, destinationFile.absolutePath)
+    }
+
+    private var downloadPollJob: Job? = null
+
+    private fun startDownloadPollLoop(downloadManager: android.app.DownloadManager, downloadId: Long, filePath: String) {
+        downloadPollJob?.cancel()
+        downloadPollJob = viewModelScope.launch(Dispatchers.IO) {
+            var lastBytes = 0L
+            var lastTime = System.currentTimeMillis()
+            while (true) {
+                delay(1000)
+                val query = android.app.DownloadManager.Query().setFilterById(downloadId)
+                val cursor = runCatching { downloadManager.query(query) }.getOrNull()
+                if (cursor == null || !cursor.moveToFirst()) {
+                    cursor?.close()
+                    continue
+                }
+
+                val bytesDownloadedIdx = cursor.getColumnIndex(android.app.DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                val bytesTotalIdx = cursor.getColumnIndex(android.app.DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                val statusIdx = cursor.getColumnIndex(android.app.DownloadManager.COLUMN_STATUS)
+
+                val downloaded = if (bytesDownloadedIdx >= 0) cursor.getLong(bytesDownloadedIdx) else 0L
+                val total = if (bytesTotalIdx >= 0) cursor.getLong(bytesTotalIdx) else 0L
+                val status = if (statusIdx >= 0) cursor.getInt(statusIdx) else android.app.DownloadManager.STATUS_RUNNING
+                cursor.close()
+
+                val now = System.currentTimeMillis()
+                val dt = ((now - lastTime) / 1000.0).coerceAtLeast(0.5)
+                val dBytes = (downloaded - lastBytes).coerceAtLeast(0L)
+                lastBytes = downloaded
+                lastTime = now
+
+                val speedBps = (dBytes / dt).toLong()
+                val progress = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0.1f
+                val remainingBytes = if (total > 0L) (total - downloaded).coerceAtLeast(0L) else 0L
+                val etaSeconds = if (speedBps > 0L) remainingBytes / speedBps else 0L
+
+                when (status) {
+                    android.app.DownloadManager.STATUS_SUCCESSFUL -> {
+                        _uiState.update { st ->
+                            st.copy(
+                                update = st.update.copy(
+                                    isDownloading = false,
+                                    downloadProgress = 1f,
+                                    downloadedBytes = (total.takeIf { it > 0L } ?: downloaded),
+                                    totalBytes = total,
+                                    downloadSpeedBytesPerSec = 0L,
+                                    downloadEtaSeconds = 0L,
+                                    downloadFilePath = filePath,
+                                    statusMessage = "Download complete"
+                                ),
+                                statusBannerMessage = "Update downloaded successfully!"
+                            )
+                        }
+                        break
+                    }
+                    android.app.DownloadManager.STATUS_FAILED -> {
+                        _uiState.update { st ->
+                            st.copy(
+                                update = st.update.copy(
+                                    isDownloading = false,
+                                    statusMessage = "Download failed"
+                                ),
+                                statusBannerMessage = "Update download failed"
+                            )
+                        }
+                        break
+                    }
+                    else -> {
+                        _uiState.update { st ->
+                            st.copy(
+                                update = st.update.copy(
+                                    isDownloading = true,
+                                    downloadProgress = progress,
+                                    downloadedBytes = downloaded,
+                                    totalBytes = total,
+                                    downloadSpeedBytesPerSec = speedBps,
+                                    downloadEtaSeconds = etaSeconds
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelDownload() {
+        val id = _uiState.value.update.downloadId
+        if (id != -1L) {
+            val context = getApplication<Application>()
+            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? android.app.DownloadManager
+            dm?.remove(id)
+        }
+        downloadPollJob?.cancel()
+        _uiState.update { st ->
+            st.copy(
+                update = st.update.copy(
+                    isDownloading = false,
+                    downloadId = -1L,
+                    showDownloadDetailsDialog = false,
+                    statusMessage = "Download canceled"
+                ),
+                statusBannerMessage = "Download canceled"
+            )
+        }
+    }
+
+    fun setShowDownloadDetailsDialog(show: Boolean) {
+        _uiState.update { st -> st.copy(update = st.update.copy(showDownloadDetailsDialog = show)) }
     }
 
     private fun formatSecondsCompact(seconds: Long): String {

@@ -95,10 +95,13 @@ fun ConnectionScreen(
     uiState: VpnUiState,
     onConnectClick: () -> Unit,
     onDisconnectClick: () -> Unit,
+    onCancelConnection: () -> Unit,
     onQuickSelectCountry: (String) -> Unit,
     onServerClick: () -> Unit,
     onRefreshIpClick: () -> Unit,
     onToggleTheme: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onOpenDownloadDetails: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val isDarkActive = when (uiState.themeMode) {
@@ -229,6 +232,61 @@ fun ConnectionScreen(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (uiState.update.isDownloading) {
+                    Surface(
+                        onClick = onOpenDownloadDetails,
+                        shape = RssShapes.pill,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.testTag("download_progress_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                progress = { uiState.update.downloadProgress },
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "${(uiState.update.downloadProgress * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                } else if (uiState.update.availableRelease != null) {
+                    Surface(
+                        onClick = onOpenUpdateDialog,
+                        shape = RssShapes.pill,
+                        color = SwiftTheme.colors.successContainer,
+                        border = BorderStroke(1.dp, SwiftTheme.colors.success),
+                        modifier = Modifier.testTag("update_available_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(SwiftTheme.colors.success)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Update",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = SwiftTheme.colors.success
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+
                 IconButton(
                     onClick = onToggleTheme,
                     modifier = Modifier.testTag("appearance_toggle_button")
@@ -435,18 +493,23 @@ fun ConnectionScreen(
                 onClick = {
                     when {
                         isConnected -> onDisconnectClick()
-                        !isConnecting && !isDisconnecting -> onConnectClick()
+                        isConnecting -> onCancelConnection()
+                        else -> onConnectClick()
                     }
                 },
                 shape = CircleShape,
                 color = when {
                     isConnected -> SwiftTheme.colors.successContainer
-                    isConnecting -> MaterialTheme.colorScheme.primaryContainer
+                    isConnecting -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
                     else -> MaterialTheme.colorScheme.surfaceVariant
                 },
                 border = BorderStroke(
                     2.dp,
-                    if (isConnected) SwiftTheme.colors.success else MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+                    when {
+                        isConnected -> SwiftTheme.colors.success
+                        isConnecting -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+                    }
                 ),
                 shadowElevation = if (isConnected) 10.dp else 4.dp,
                 modifier = Modifier
@@ -460,21 +523,21 @@ fun ConnectionScreen(
                 ) {
                     Icon(
                         imageVector = if (isConnected) Icons.Filled.Lock else Icons.Filled.PowerSettingsNew,
-                        contentDescription = if (isConnected) "Disconnect VPN" else "Connect VPN",
-                        tint = accentColor,
+                        contentDescription = if (isConnected) "Disconnect VPN" else if (isConnecting) "Cancel Connection" else "Connect VPN",
+                        tint = if (isConnecting) MaterialTheme.colorScheme.error else accentColor,
                         modifier = Modifier.size(44.dp)
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = when (uiState.connectionState) {
                             ConnectionState.CONNECTED -> "SECURED"
-                            ConnectionState.CONNECTING -> "STARTING"
+                            ConnectionState.CONNECTING -> "CANCEL"
                             ConnectionState.DISCONNECTING -> "CLOSING"
                             ConnectionState.DISCONNECTED -> "CONNECT"
                         },
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
-                        color = accentColor
+                        color = if (isConnecting) MaterialTheme.colorScheme.error else accentColor
                     )
                 }
             }

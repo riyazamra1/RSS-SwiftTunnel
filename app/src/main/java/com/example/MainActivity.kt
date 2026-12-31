@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
                         splitTunnelApps = viewModel.splitTunnelApps,
                         buildWireGuardConfig = viewModel::buildWireGuardConfig,
                         onConnectClick = viewModel::connect,
+                        onCancelConnection = viewModel::cancelConnection,
                         onDisconnectConfirmed = viewModel::disconnect,
                         onCountrySelected = viewModel::selectCountryAndConnect,
                         onAutoWarpSelected = viewModel::selectAutoWarpAndConnect,
@@ -63,6 +64,10 @@ class MainActivity : ComponentActivity() {
                         onOpenUpdateDialog = viewModel::openUpdateDialog,
                         onDismissUpdateDialog = viewModel::dismissUpdateDialog,
                         onSkipUpdateVersion = viewModel::skipUpdateVersion,
+                        onStartDownload = viewModel::startDownloadUpdate,
+                        onCancelDownload = viewModel::cancelDownload,
+                        onOpenDownloadDetails = { viewModel.setShowDownloadDetailsDialog(true) },
+                        onDismissDownloadDetails = { viewModel.setShowDownloadDetailsDialog(false) },
                         onBannerConsumed = viewModel::clearStatusBanner
                     )
                 }

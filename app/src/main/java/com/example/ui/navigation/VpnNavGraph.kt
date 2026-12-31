@@ -62,9 +62,11 @@ import com.example.ui.screens.ServerListScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SpeedTestScreen
 import com.example.ui.screens.UpdateAvailableDialog
+import com.example.ui.screens.DownloadDetailsDialog
 import com.example.ui.screens.formatDataSize
 import com.example.ui.screens.formatDuration
 import com.example.ui.theme.SwiftTheme
+import com.example.update.GitHubReleaseInfo
 import com.example.update.GitHubUpdateManager
 import com.example.viewmodel.VpnUiState
 import kotlinx.coroutines.launch
@@ -88,6 +90,7 @@ fun VpnNavGraph(
     splitTunnelApps: List<SplitTunnelApp>,
     buildWireGuardConfig: () -> String,
     onConnectClick: () -> Unit,
+    onCancelConnection: () -> Unit,
     onDisconnectConfirmed: () -> Unit,
     onCountrySelected: (String) -> Unit,
     onAutoWarpSelected: () -> Unit,
@@ -121,6 +124,10 @@ fun VpnNavGraph(
     onOpenUpdateDialog: () -> Unit,
     onDismissUpdateDialog: () -> Unit,
     onSkipUpdateVersion: (String) -> Unit,
+    onStartDownload: (GitHubReleaseInfo) -> Unit,
+    onCancelDownload: () -> Unit,
+    onOpenDownloadDetails: () -> Unit,
+    onDismissDownloadDetails: () -> Unit,
     onBannerConsumed: () -> Unit
 ) {
     val navController = rememberNavController()
@@ -285,6 +292,7 @@ fun VpnNavGraph(
                     uiState = uiState,
                     onConnectClick = { requestVpnPermissionsAndRun(onConnectClick) },
                     onDisconnectClick = { showDisconnectConfirm = true },
+                    onCancelConnection = onCancelConnection,
                     onQuickSelectCountry = { code ->
                         requestVpnPermissionsAndRun {
                             if (code.isBlank()) onAutoWarpSelected() else onCountrySelected(code)
@@ -308,6 +316,8 @@ fun VpnNavGraph(
                         }
                         onThemeModeChanged(if (currentlyDark) ThemeMode.LIGHT else ThemeMode.DARK)
                     },
+                    onOpenUpdateDialog = onOpenUpdateDialog,
+                    onOpenDownloadDetails = onOpenDownloadDetails,
                     onShowMessage = ::showMessage
                 )
             }
@@ -432,12 +442,28 @@ fun VpnNavGraph(
     if (uiState.update.showUpdateDialog && pendingRelease != null) {
         UpdateAvailableDialog(
             release = pendingRelease,
+            onStartDownload = onStartDownload,
             onOpenUrl = { url ->
                 val ok = GitHubUpdateManager.openExternalUrl(context, url)
                 if (!ok) showMessage("Unable to open GitHub link on this device")
             },
             onSkipVersion = onSkipUpdateVersion,
             onDismiss = onDismissUpdateDialog
+        )
+    }
+
+    if (uiState.update.showDownloadDetailsDialog) {
+        DownloadDetailsDialog(
+            release = uiState.update.availableRelease,
+            isDownloading = uiState.update.isDownloading,
+            progress = uiState.update.downloadProgress,
+            downloadedBytes = uiState.update.downloadedBytes,
+            totalBytes = uiState.update.totalBytes,
+            speedBytesPerSec = uiState.update.downloadSpeedBytesPerSec,
+            etaSeconds = uiState.update.downloadEtaSeconds,
+            downloadFilePath = uiState.update.downloadFilePath,
+            onCancelDownload = onCancelDownload,
+            onDismiss = onDismissDownloadDetails
         )
     }
 }

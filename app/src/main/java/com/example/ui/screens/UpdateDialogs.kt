@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -9,16 +10,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +41,7 @@ import java.util.Locale
 @Composable
 fun UpdateAvailableDialog(
     release: GitHubReleaseInfo,
+    onStartDownload: (GitHubReleaseInfo) -> Unit,
     onOpenUrl: (String) -> Unit,
     onSkipVersion: (String) -> Unit,
     onDismiss: () -> Unit
@@ -101,36 +106,35 @@ fun UpdateAvailableDialog(
                 }
 
                 Text(
-                    text = "Android & Google Play restrict silent in-app APK installs. Open the GitHub link to download and update in-place (same signing key keeps all saved tunnels and settings).",
+                    text = "Confirm to start background download in-app. Continues downloading if app is closed, and notifies when finished.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 if (release.apkDownloadUrl != null) {
                     Spacer(modifier = Modifier.height(2.dp))
-                    OutlinedButton(
+                    Button(
                         onClick = {
-                            onOpenUrl(release.apkDownloadUrl)
-                            onDismiss()
+                            onStartDownload(release)
                         },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("download_release_apk_button")
                     ) {
-                        Text("Download APK (${sizeMb ?: "GitHub"})")
+                        Text("Auto Download In-App (${sizeMb ?: "APK"})")
                     }
                 }
             }
         },
         confirmButton = {
-            Button(
+            TextButton(
                 onClick = {
                     onOpenUrl(release.htmlUrl)
                     onDismiss()
                 },
                 modifier = Modifier.testTag("open_release_page_button")
             ) {
-                Text("Open Release")
+                Text("View Release")
             }
         },
         dismissButton = {
@@ -145,6 +149,178 @@ fun UpdateAvailableDialog(
                 }
                 TextButton(onClick = onDismiss) {
                     Text("Later")
+                }
+            }
+        }
+    )
+}
+
+@Composable
+fun DownloadDetailsDialog(
+    release: GitHubReleaseInfo?,
+    isDownloading: Boolean,
+    progress: Float,
+    downloadedBytes: Long,
+    totalBytes: Long,
+    speedBytesPerSec: Long,
+    etaSeconds: Long,
+    downloadFilePath: String?,
+    onCancelDownload: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val downloadedMb = downloadedBytes / 1_048_576.0
+    val totalMb = if (totalBytes > 0L) totalBytes / 1_048_576.0 else (release?.apkSizeBytes ?: 0L) / 1_048_576.0
+    val remainMb = (totalMb - downloadedMb).coerceAtLeast(0.0)
+    val speedKb = speedBytesPerSec / 1024.0
+    val speedLabel = if (speedKb >= 1024.0) {
+        String.format(Locale.US, "%.1f MB/s", speedKb / 1024.0)
+    } else {
+        String.format(Locale.US, "%.0f KB/s", speedKb)
+    }
+    val etaLabel = if (etaSeconds > 0L) {
+        val m = etaSeconds / 60
+        val s = etaSeconds % 60
+        if (m > 0) "${m}m ${s}s" else "${s}s"
+    } else "Calculating..."
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isDownloading) "Downloading Update..." else "Download Complete",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                RssStatusBadge(
+                    label = if (isDownloading) "${(progress * 100).toInt()}%" else "Ready",
+                    tone = if (isDownloading) RssTone.PRIMARY else RssTone.SUCCESS
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(RssSpacing.sm)
+            ) {
+                if (isDownloading) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(90.dp)) {
+                        CircularProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.size(90.dp),
+                            strokeWidth = 8.dp,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                        Text(
+                            text = "${(progress * 100).toInt()}%",
+                            style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMonoFamily),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+
+                Surface(
+                    shape = RssShapes.tile,
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(RssSpacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = release?.title ?: release?.tagName ?: "SwiftTunnel Update",
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(
+                                text = "Downloaded:",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = String.format(Locale.US, "%.1f MB / %.1f MB", downloadedMb, totalMb),
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(
+                                text = "Remaining Size:",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = String.format(Locale.US, "%.1f MB", remainMb),
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily)
+                            )
+                        }
+                        if (isDownloading) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    text = "Speed:",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = speedLabel,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily)
+                                )
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    text = "Remaining Time:",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = etaLabel,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = if (isDownloading) {
+                        "Download continues in background even if app is closed. You will receive a notification when finished."
+                    } else {
+                        "Download finished successfully. Tap notification or install to update in-place."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            if (isDownloading) {
+                OutlinedButton(
+                    onClick = onCancelDownload,
+                    modifier = Modifier.testTag("cancel_download_button")
+                ) {
+                    Text("Cancel Download")
+                }
+            } else {
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("close_download_dialog_button")
+                ) {
+                    Text("Done")
+                }
+            }
+        },
+        dismissButton = {
+            if (isDownloading) {
+                TextButton(onClick = onDismiss) {
+                    Text("Run in Background")
                 }
             }
         }
