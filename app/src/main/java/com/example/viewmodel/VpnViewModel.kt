@@ -140,6 +140,8 @@ data class VpnUiState(
     val publicCountryCode: String = "",
     val publicCity: String = "",
     val publicIsp: String = "",
+    val localCountryCode: String = "",
+    val localCountryName: String = "",
     val networkTransportLabel: String = "Checking...",
     val systemDnsServers: List<String> = emptyList(),
     val isVpnTransportActive: Boolean = false,
@@ -206,8 +208,24 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private var isTransitioningTunnel: Boolean = false
     @Volatile
     private var preConnectIp: String = ""
+    @Volatile
+    private var preConnectCountryCode: String = ""
+    @Volatile
+    private var preConnectCountry: String = ""
 
     init {
+        // Load cached + bundled real countries immediately so the Country picker opens in 0ms
+        viewModelScope.launch(Dispatchers.IO) {
+            val instantGroups = runCatching {
+                VpnGateRepository.loadCachedGroupsFromDisk(getApplication())
+            }.getOrDefault(emptyList())
+            if (instantGroups.isNotEmpty()) {
+                _uiState.update { st ->
+                    if (st.countryGroups.isEmpty()) st.copy(countryGroups = instantGroups) else st
+                }
+            }
+        }
+
         viewModelScope.launch {
             runCatching {
                 val saved = repo.settingsFlow.first()
@@ -270,14 +288,24 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     val elapsed = if (ovpnSession.connectedSinceEpochMs > 0L) {
                         ((System.currentTimeMillis() - ovpnSession.connectedSinceEpochMs) / 1000L).coerceAtLeast(0L)
                     } else 0L
+                    val restoredCode = ovpnSession.countryCode.ifBlank { _uiState.value.selectedCountryCode }
+                    val restoredName = ovpnSession.countryName.ifBlank {
+                        _uiState.value.countryGroups.firstOrNull { it.countryCode == restoredCode }?.countryName
+                            ?: restoredCode.ifBlank { "Country VPN" }
+                    }
                     _uiState.update { st ->
                         st.copy(
-                            selectedCountryCode = ovpnSession.countryCode.ifBlank { st.selectedCountryCode },
+                            selectedCountryCode = restoredCode,
+                            publicCountryCode = restoredCode,
+                            publicCountry = restoredName,
+                            publicCity = "",
+                            publicIsp = if (ovpnSession.hostName.isNotBlank()) "OpenVPN • ${ovpnSession.hostName}" else st.publicIsp,
+                            publicIpAddress = ovpnSession.serverIp.ifBlank { st.publicIpAddress },
                             connectionState = ConnectionState.CONNECTED,
-                            connectionPhase = "${ovpnSession.countryName.ifBlank { "Country VPN" }} • Max Speed",
+                            connectionPhase = "$restoredName • Max Speed",
                             handshakeProgress = 1f,
                             connectedTimeSeconds = elapsed,
-                            telemetrySourceLabel = "OPENVPN (${ovpnSession.countryCode.ifBlank { "VPN" }})",
+                            telemetrySourceLabel = "OPENVPN (${restoredCode.ifBlank { "VPN" }})",
                             isVpnTransportActive = true
                         )
                     }
@@ -408,24 +436,45 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { st ->
                 res.fold(
                     onSuccess = { geo ->
-                        st.copy(
-                            publicIpAddress = geo.ip,
-                            publicCountry = geo.country,
-                            publicCountryCode = geo.countryCode,
-                            publicCity = geo.city,
-                            publicIsp = geo.isp,
-                            isFetchingIp = false
-                        )
+                        val isStaleLocalWhileVpn = vpnUp &&
+                            preConnectIp.isNotBlank() &&
+                            geo.ip == preConnectIp
+                        if (isStaleLocalWhileVpn && !forceFresh) {
+                            st.copy(isFetchingIp = false)
+                        } else if (vpnUp && st.selectedCountryCode.isNotBlank() &&
+                            preConnectCountryCode.isNotBlank() &&
+                            geo.countryCode.equals(preConnectCountryCode, ignoreCase = true) &&
+                            !geo.countryCode.equals(st.selectedCountryCode, ignoreCase = true)
+                        ) {
+                            // Do not overwrite active OpenVPN connected country with local ISP country
+                            st.copy(isFetchingIp = false)
+                        } else {
+                            st.copy(
+                                publicIpAddress = geo.ip,
+                                publicCountry = geo.country,
+                                publicCountryCode = geo.countryCode,
+                                publicCity = geo.city,
+                                publicIsp = geo.isp,
+                                localCountryCode = if (!vpnUp && geo.countryCode.isNotBlank()) geo.countryCode else st.localCountryCode,
+                                localCountryName = if (!vpnUp && geo.country.isNotBlank()) geo.country else st.localCountryName,
+                                isFetchingIp = false
+                            )
+                        }
                     },
                     onFailure = {
-                        st.copy(
-                            publicIpAddress = if (!snapshot.isOnline && !vpnUp) "Offline" else "Unavailable",
-                            publicCountry = "",
-                            publicCountryCode = "",
-                            publicCity = "",
-                            publicIsp = "",
-                            isFetchingIp = false
-                        )
+                        if (vpnUp && st.selectedCountryCode.isNotBlank()) {
+                            // Keep displaying the connected OpenVPN country even if GeoIP probe fails
+                            st.copy(isFetchingIp = false)
+                        } else {
+                            st.copy(
+                                publicIpAddress = if (!snapshot.isOnline && !vpnUp) "Offline" else "Unavailable",
+                                publicCountry = if (vpnUp) st.publicCountry else "",
+                                publicCountryCode = if (vpnUp) st.publicCountryCode else "",
+                                publicCity = if (vpnUp) st.publicCity else "",
+                                publicIsp = if (vpnUp) st.publicIsp else "",
+                                isFetchingIp = false
+                            )
+                        }
                     }
                 )
             }
@@ -439,30 +488,39 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val retryDelays = listOf(1200L, 2500L, 3500L, 5000L)
             for (waitMs in retryDelays) {
                 delay(waitMs)
-                if (!wireGuard.isTunnelUp() && !openVpn.isTunnelUp()) break
+                val ovpnUp = openVpn.isTunnelUp()
+                val wgUp = wireGuard.isTunnelUp()
+                if (!wgUp && !ovpnUp) break
                 val snapshot = RealNetworkEngine.getNetworkSnapshot(context)
                 val res = RealNetworkEngine.fetchPublicIpGeo(context, forceFresh = true)
                 val geo = res.getOrNull()
                 if (geo != null) {
-                    _uiState.update { st ->
-                        st.copy(
-                            networkTransportLabel = snapshot.transportLabel,
-                            systemDnsServers = snapshot.dnsServers,
-                            isVpnTransportActive = snapshot.isVpnTransportActive || true,
-                            publicIpAddress = geo.ip,
-                            publicCountry = geo.country,
-                            publicCountryCode = geo.countryCode,
-                            publicCity = geo.city,
-                            publicIsp = geo.isp,
-                            isFetchingIp = false
-                        )
-                    }
-                    // Stop retrying once we confirm exit IP changed away from the pre-VPN ISP IP
-                    if (previousIp.isBlank() || geo.ip != previousIp) {
+                    val isStillOldIp = previousIp.isNotBlank() && geo.ip == previousIp
+                    val isLocalLeakOnOpenVpn = ovpnUp &&
+                        _uiState.value.selectedCountryCode.isNotBlank() &&
+                        preConnectCountryCode.isNotBlank() &&
+                        geo.countryCode.equals(preConnectCountryCode, ignoreCase = true) &&
+                        !geo.countryCode.equals(_uiState.value.selectedCountryCode, ignoreCase = true)
+
+                    if (!isStillOldIp && !isLocalLeakOnOpenVpn) {
+                        _uiState.update { st ->
+                            st.copy(
+                                networkTransportLabel = snapshot.transportLabel,
+                                systemDnsServers = snapshot.dnsServers,
+                                isVpnTransportActive = true,
+                                publicIpAddress = geo.ip,
+                                publicCountry = geo.country.ifBlank { st.publicCountry },
+                                publicCountryCode = geo.countryCode.ifBlank { st.publicCountryCode },
+                                publicCity = geo.city,
+                                publicIsp = geo.isp.ifBlank { st.publicIsp },
+                                isFetchingIp = false
+                            )
+                        }
                         break
                     }
                 }
             }
+            _uiState.update { st -> st.copy(isFetchingIp = false) }
         }
     }
 
@@ -503,7 +561,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.isLoadingCountries) return
         _uiState.update { it.copy(isLoadingCountries = true, countryLoadError = null) }
         viewModelScope.launch {
-            val res = VpnGateRepository.fetchCountryGroups()
+            val res = VpnGateRepository.fetchCountryGroups(getApplication())
             res.fold(
                 onSuccess = { groups ->
                     _uiState.update { st ->
@@ -731,10 +789,17 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun connectOpenVpnCountry(countryCode: String) {
-        // Remember pre-VPN ISP IP so post-connect refresh retries until the new exit IP appears
-        val currentIp = _uiState.value.publicIpAddress
-        if (currentIp.isNotBlank() && currentIp != "Unavailable" && currentIp != "Offline" && !wireGuard.isTunnelUp() && !openVpn.isTunnelUp()) {
-            preConnectIp = currentIp
+        // Remember pre-VPN ISP IP & local country so connected UI never displays stale local country
+        val stBefore = _uiState.value
+        val currentIp = stBefore.publicIpAddress
+        if (!wireGuard.isTunnelUp() && !openVpn.isTunnelUp()) {
+            if (currentIp.isNotBlank() && currentIp != "Unavailable" && currentIp != "Offline") {
+                preConnectIp = currentIp
+            }
+            if (stBefore.publicCountryCode.isNotBlank()) {
+                preConnectCountryCode = stBefore.publicCountryCode
+                preConnectCountry = stBefore.publicCountry
+            }
         }
         // Ensure WireGuard is lowered so Android routes cleanly through OpenVPN
         runCatching { wireGuard.disconnect() }
@@ -749,7 +814,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     handshakeProgress = 0.2f
                 )
             }
-            val fetched = VpnGateRepository.fetchCountryGroups()
+            val fetched = VpnGateRepository.fetchCountryGroups(getApplication())
             fetched.onSuccess { list ->
                 _uiState.update { it.copy(countryGroups = list) }
                 group = list.firstOrNull { it.countryCode == countryCode }
@@ -820,6 +885,14 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     telemetrySourceLabel = "OPENVPN (${resolvedGroup.countryCode})",
                     downloadHistory = List(20) { 0.0 },
                     uploadHistory = List(20) { 0.0 },
+                    publicCountryCode = resolvedGroup.countryCode,
+                    publicCountry = resolvedGroup.countryName,
+                    publicCity = "",
+                    publicIsp = "OpenVPN • ${connectedServer.hostName}",
+                    publicIpAddress = connectedServer.ip,
+                    localCountryCode = preConnectCountryCode.ifBlank { it.localCountryCode },
+                    localCountryName = preConnectCountry.ifBlank { it.localCountryName },
+                    isFetchingIp = true,
                     isVpnTransportActive = true,
                     statusBannerMessage = "Connected to ${resolvedGroup.countryName} (${connectedServer.speedMbps} Mbps)"
                 )
@@ -840,9 +913,16 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun connectWireGuardProfile() {
-        val currentIp = _uiState.value.publicIpAddress
-        if (currentIp.isNotBlank() && currentIp != "Unavailable" && currentIp != "Offline" && !wireGuard.isTunnelUp() && !openVpn.isTunnelUp()) {
-            preConnectIp = currentIp
+        val stBefore = _uiState.value
+        val currentIp = stBefore.publicIpAddress
+        if (!wireGuard.isTunnelUp() && !openVpn.isTunnelUp()) {
+            if (currentIp.isNotBlank() && currentIp != "Unavailable" && currentIp != "Offline") {
+                preConnectIp = currentIp
+            }
+            if (stBefore.publicCountryCode.isNotBlank()) {
+                preConnectCountryCode = stBefore.publicCountryCode
+                preConnectCountry = stBefore.publicCountry
+            }
         }
         runCatching { openVpn.disconnect() }
 
@@ -907,7 +987,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.CONNECTED,
-                        connectionPhase = "Real WireGuard tunnel active",
+                        connectionPhase = "Protected Edge • Private IP active",
                         connectionError = null,
                         handshakeProgress = 1f,
                         connectedTimeSeconds = 0,
@@ -916,8 +996,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         telemetrySourceLabel = "WIREGUARD TUNNEL",
                         downloadHistory = List(20) { 0.0 },
                         uploadHistory = List(20) { 0.0 },
+                        localCountryCode = preConnectCountryCode.ifBlank { it.localCountryCode },
+                        localCountryName = preConnectCountry.ifBlank { it.localCountryName },
+                        isFetchingIp = true,
                         isVpnTransportActive = true,
-                        statusBannerMessage = "Connected to ${profile.name}"
+                        statusBannerMessage = "IP hidden via Protected Edge. Pick a country below to change country."
                     )
                 }
                 startTimerLoop()
@@ -1740,10 +1823,59 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrDefault(false)
     }
 
+    private fun verifyApkSignatureMatchesInstalled(context: Context, filePath: String?): Boolean {
+        if (filePath.isNullOrBlank()) return true
+        val file = java.io.File(filePath)
+        if (!file.exists() || !file.canRead()) return true
+
+        return runCatching {
+            val pm = context.packageManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val flags = android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                val installedInfo = pm.getPackageInfo(context.packageName, flags)
+                val archiveInfo = pm.getPackageArchiveInfo(filePath, flags) ?: return@runCatching true
+                val installedSigs = installedInfo.signingInfo?.apkContentsSigners
+                    ?.map { it.toCharsString() }?.toSet().orEmpty()
+                val archiveSigs = archiveInfo.signingInfo?.apkContentsSigners
+                    ?.map { it.toCharsString() }?.toSet().orEmpty()
+                if (installedSigs.isEmpty() || archiveSigs.isEmpty()) true
+                else installedSigs.intersect(archiveSigs).isNotEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                val flags = android.content.pm.PackageManager.GET_SIGNATURES
+                @Suppress("DEPRECATION")
+                val installedInfo = pm.getPackageInfo(context.packageName, flags)
+                @Suppress("DEPRECATION")
+                val archiveInfo = pm.getPackageArchiveInfo(filePath, flags) ?: return@runCatching true
+                @Suppress("DEPRECATION")
+                val installedSigs = installedInfo.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+                @Suppress("DEPRECATION")
+                val archiveSigs = archiveInfo.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+                if (installedSigs.isEmpty() || archiveSigs.isEmpty()) true
+                else installedSigs.intersect(archiveSigs).isNotEmpty()
+            }
+        }.getOrDefault(true)
+    }
+
     fun installDownloadedUpdate() {
         val context = getApplication<Application>()
         val u = _uiState.value.update
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? android.app.DownloadManager
+
+        // Refuse to tell the user to uninstall — catch signature mismatches upfront so app data stays safe
+        if (!verifyApkSignatureMatchesInstalled(context, u.downloadFilePath)) {
+            val msg = "Update blocked to protect your data: this APK was signed with a different key than your installed app. Rebuild with the same signing key to update in place without uninstalling."
+            _uiState.update { st ->
+                st.copy(
+                    update = st.update.copy(
+                        downloadErrorMessage = msg,
+                        statusMessage = "Signing key mismatch — data protected"
+                    ),
+                    statusBannerMessage = msg
+                )
+            }
+            return
+        }
 
         val contentUri: Uri? = runCatching {
             if (u.downloadId != -1L && dm != null) {
@@ -1780,7 +1912,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _uiState.update { st ->
                 st.copy(
-                    statusBannerMessage = "If Android shows a conflict error, uninstall the old app once before installing the new APK."
+                    statusBannerMessage = "Installing update in place — your profiles and settings will be preserved."
                 )
             }
         }

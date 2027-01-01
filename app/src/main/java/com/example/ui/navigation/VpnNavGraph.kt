@@ -302,6 +302,7 @@ fun VpnNavGraph(
                             if (code.isBlank()) onAutoWarpSelected() else onCountrySelected(code)
                         }
                     },
+                    onRefreshCountries = onRefreshCountries,
                     onServerClick = {
                         navController.navigate(Screen.Servers.route) {
                             popUpTo(navController.graph.findStartDestination().id) {

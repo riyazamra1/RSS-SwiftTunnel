@@ -98,4 +98,13 @@ class VpnFixesTest {
         )
         assertEquals(0, shadowNm.allNotifications.size)
     }
+
+    @Test
+    fun `loadCachedGroupsFromDisk returns instant bundled real countries offline`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val groups = VpnGateRepository.loadCachedGroupsFromDisk(context)
+        assertTrue("Expected instant country list (>= 10 countries), got ${groups.size}", groups.size >= 10)
+        assertTrue("Expected Japan in instant country list", groups.any { it.countryCode == "JP" })
+        assertTrue("Expected United States in instant country list", groups.any { it.countryCode == "US" })
+    }
 }

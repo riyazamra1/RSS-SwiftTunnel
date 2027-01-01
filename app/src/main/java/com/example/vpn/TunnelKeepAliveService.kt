@@ -17,6 +17,7 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.os.Build
 import android.os.IBinder
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -256,12 +257,37 @@ class TunnelKeepAliveService : Service() {
                 speedText.ifBlank { "Encrypted & Protected" }
             }
 
+            val collapsedViews = RemoteViews(context.packageName, R.layout.notification_vpn_collapsed).apply {
+                setTextViewText(R.id.notif_title, title)
+                setTextViewText(R.id.notif_body, body)
+                if (appBitmap != null) {
+                    setImageViewBitmap(R.id.notif_color_icon, appBitmap)
+                } else {
+                    setImageViewResource(R.id.notif_color_icon, R.mipmap.ic_launcher_round)
+                }
+                setOnClickPendingIntent(R.id.notif_disconnect_btn, disconnectPending)
+            }
+
+            val expandedViews = RemoteViews(context.packageName, R.layout.notification_vpn_expanded).apply {
+                setTextViewText(R.id.notif_title, title)
+                setTextViewText(R.id.notif_body, body)
+                if (appBitmap != null) {
+                    setImageViewBitmap(R.id.notif_color_icon, appBitmap)
+                } else {
+                    setImageViewResource(R.id.notif_color_icon, R.mipmap.ic_launcher_round)
+                }
+                setOnClickPendingIntent(R.id.notif_disconnect_btn, disconnectPending)
+            }
+
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_vpn_notification)
                 .setColor(BRAND_NOTIFICATION_COLOR)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setSubText("SwiftTunnel")
+                .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+                .setCustomContentView(collapsedViews)
+                .setCustomBigContentView(expandedViews)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(false)

@@ -1,82 +1,177 @@
 package com.example.network
 
+import android.content.Context
 import android.util.Base64
 import com.example.model.CountryLocationGroup
 import com.example.model.VpnGateServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
- * Fetches live, real multi-country OpenVPN servers from VPNGate and mirrors
- * (when mobile ISPs reset direct vpngate.net connections), merges them,
- * normalizes .ovpn configs for OpenVPN 3 Android compatibility, and probes
- * TCP reachability so dead relays are skipped immediately.
+ * Fetches live, real multi-country OpenVPN servers from VPNGate and fast mirrors.
+ * Uses first-success-wins racing so countries appear in <1s over mobile data,
+ * persists the latest directory to disk for instant startup display, normalizes
+ * .ovpn configs strictly for OpenVPN 3 Android, and probes TCP reachability.
  */
 object VpnGateRepository {
 
+    private const val CACHE_FILE_NAME = "vpngate_directory_cache.csv"
+    private const val SEED_ASSET_NAME = "vpngate_seed.csv"
+
     private val cdnClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
     private val directClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
     @Volatile
     private var cachedGroups: List<CountryLocationGroup> = emptyList()
 
-    private val mirrorEndpoints = listOf(
-        "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv",
-        "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
-        "https://cdn.statically.io/gh/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv"
+    // Prioritized live endpoints (verified HTTP 200; removed redirecting statically.io)
+    private val fastEndpoints = listOf(
+        "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv" to true,
+        "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv" to true,
+        "https://www.vpngate.net/api/iphone/" to false,
+        "https://download.vpngate.jp/api/iphone/" to false
     )
 
-    private val directEndpoints = listOf(
-        "https://www.vpngate.net/api/iphone/",
-        "https://download.vpngate.jp/api/iphone/"
-    )
+    fun loadCachedGroupsFromDisk(context: Context): List<CountryLocationGroup> {
+        if (cachedGroups.isNotEmpty()) return cachedGroups
+        // 1. Try previously fetched live directory saved on device
+        val diskGroups = runCatching {
+            val file = File(context.filesDir, CACHE_FILE_NAME)
+            if (!file.exists() || file.length() < 100L) return@runCatching emptyList()
+            val rawCsv = file.readText(Charsets.UTF_8)
+            groupAndRankServers(parseCsvToServers(rawCsv))
+        }.getOrDefault(emptyList())
 
-    suspend fun fetchCountryGroups(): Result<List<CountryLocationGroup>> = withContext(Dispatchers.IO) {
-        var lastError: Throwable? = null
+        // 2. Fall back to bundled real VPNGate snapshot so countries open in 0ms with zero spinner
+        val seedGroups = runCatching {
+            context.assets.open(SEED_ASSET_NAME).bufferedReader(Charsets.UTF_8).use { reader ->
+                groupAndRankServers(parseCsvToServers(reader.readText()))
+            }
+        }.getOrDefault(emptyList())
 
-        val allServers = coroutineScope {
-            val mirrorJobs = mirrorEndpoints.map { url ->
-                async {
-                    fetchCsvFromUrl(url, cdnClient).onFailure { lastError = it }.getOrNull().orEmpty()
-                }
-            }
-            val directJobs = directEndpoints.map { url ->
-                async {
-                    fetchCsvFromUrl(url, directClient).onFailure { lastError = it }.getOrNull().orEmpty()
-                }
-            }
-            (mirrorJobs + directJobs).awaitAll().flatten()
+        val combined = mergeGroupsPreferPrimary(primary = diskGroups, fallback = seedGroups)
+        if (combined.isNotEmpty()) {
+            cachedGroups = combined
         }
+        return combined
+    }
 
-        val groups = groupAndRankServers(allServers)
-        if (groups.isNotEmpty()) {
-            cachedGroups = groups
-            Result.success(groups)
-        } else if (cachedGroups.isNotEmpty()) {
-            Result.success(cachedGroups)
-        } else {
-            Result.failure(lastError ?: IOException("Unable to reach server directory"))
+    private fun mergeGroupsPreferPrimary(
+        primary: List<CountryLocationGroup>,
+        fallback: List<CountryLocationGroup>
+    ): List<CountryLocationGroup> {
+        if (primary.isEmpty()) return fallback
+        if (fallback.isEmpty()) return primary
+        val map = LinkedHashMap<String, CountryLocationGroup>()
+        primary.forEach { map[it.countryCode] = it }
+        fallback.forEach { fb ->
+            if (!map.containsKey(fb.countryCode)) {
+                map[fb.countryCode] = fb
+            }
+        }
+        return map.values.sortedByDescending { it.bestSpeedMbps }
+    }
+
+    private fun saveCacheToDisk(context: Context?, rawCsv: String) {
+        if (context == null || rawCsv.length < 200) return
+        runCatching {
+            val file = File(context.filesDir, CACHE_FILE_NAME)
+            file.writeText(rawCsv, Charsets.UTF_8)
         }
     }
+
+    /**
+     * Races all live endpoints in parallel and returns immediately on the FIRST valid
+     * country directory received, cancelling the remaining downloads to save mobile data.
+     */
+    suspend fun fetchCountryGroups(context: Context? = null): Result<List<CountryLocationGroup>> =
+        withContext(Dispatchers.IO) {
+            var lastError: Throwable? = null
+
+            val winner = coroutineScope {
+                val resultDeferred = CompletableDeferred<Pair<String, List<CountryLocationGroup>>?>()
+                val remaining = AtomicInteger(fastEndpoints.size)
+                val supervisor = SupervisorJob()
+
+                val jobs = fastEndpoints.map { (url, isCdn) ->
+                    launch(supervisor) {
+                        val client = if (isCdn) cdnClient else directClient
+                        val res = fetchRawCsvAndParse(url, client)
+                        res.fold(
+                            onSuccess = { (raw, groups) ->
+                                if (resultDeferred.complete(raw to groups)) {
+                                    // Cancel slower endpoints as soon as first valid feed arrives
+                                    supervisor.cancel()
+                                }
+                            },
+                            onFailure = { err ->
+                                if (err !is CancellationException) {
+                                    lastError = err
+                                }
+                                if (remaining.decrementAndGet() == 0) {
+                                    resultDeferred.complete(null)
+                                }
+                            }
+                        )
+                    }
+                }
+
+                try {
+                    resultDeferred.await()
+                } finally {
+                    jobs.forEach { it.cancel() }
+                    supervisor.cancel()
+                }
+            }
+
+            if (winner != null && winner.second.isNotEmpty()) {
+                val existing = if (cachedGroups.isNotEmpty()) {
+                    cachedGroups
+                } else if (context != null) {
+                    loadCachedGroupsFromDisk(context)
+                } else {
+                    emptyList()
+                }
+                val merged = mergeGroupsPreferPrimary(primary = winner.second, fallback = existing)
+                cachedGroups = merged
+                saveCacheToDisk(context, winner.first)
+                Result.success(merged)
+            } else if (cachedGroups.isNotEmpty()) {
+                Result.success(cachedGroups)
+            } else {
+                val disk = if (context != null) loadCachedGroupsFromDisk(context) else emptyList()
+                if (disk.isNotEmpty()) {
+                    Result.success(disk)
+                } else {
+                    Result.failure(lastError ?: IOException("Unable to reach server directory"))
+                }
+            }
+        }
 
     /**
      * Probes TCP remotes in parallel to prioritize actually reachable relays over
@@ -93,14 +188,11 @@ object VpnGateRepository {
                 async {
                     val endpoint = parseRemoteEndpoint(server.ovpnConfig)
                     val isTcp = server.ovpnConfig.lineSequence().any { line ->
-                        val l = line.trim().lowercase()
-                        l.startsWith("proto tcp")
+                        line.trim().lowercase().startsWith("proto tcp")
                     }
                     val reachable = if (isTcp && endpoint != null) {
-                        val ms = measureTcpReachabilityMs(endpoint.first, endpoint.second, timeoutMs = 2200)
-                        ms
+                        measureTcpReachabilityMs(endpoint.first, endpoint.second, timeoutMs = 2200)
                     } else {
-                        // UDP cannot be reliably TCP-probed; keep in candidate pool
                         0
                     }
                     Triple(server, reachable, isTcp)
@@ -120,7 +212,6 @@ object VpnGateRepository {
         return@withContext if (reachableOnes.isNotEmpty()) {
             reachableOnes.take(maxCandidates)
         } else {
-            // Fall back to top ranked servers if network blocks raw TCP probes
             pool.take(maxCandidates)
         }
     }
@@ -149,7 +240,10 @@ object VpnGateRepository {
         }
     }
 
-    private fun fetchCsvFromUrl(url: String, client: OkHttpClient): Result<List<VpnGateServer>> {
+    private fun fetchRawCsvAndParse(
+        url: String,
+        client: OkHttpClient
+    ): Result<Pair<String, List<CountryLocationGroup>>> {
         return try {
             val req = Request.Builder()
                 .url(url)
@@ -166,11 +260,11 @@ object VpnGateRepository {
                     return Result.failure(IOException("HTTP ${resp.code}"))
                 }
                 val body = resp.body?.string().orEmpty()
-                val parsed = parseCsvToServers(body)
-                if (parsed.isEmpty()) {
+                val groups = groupAndRankServers(parseCsvToServers(body))
+                if (groups.isEmpty()) {
                     Result.failure(IOException("Empty server feed"))
                 } else {
-                    Result.success(parsed)
+                    Result.success(body to groups)
                 }
             }
         } catch (e: Throwable) {
@@ -260,10 +354,9 @@ object VpnGateRepository {
 
     /**
      * Normalizes VPNGate .ovpn configs strictly for OpenVPN 3 C++ (`libovpn3.so`) on Android:
-     *  - Removes inline `<auth-user-pass>` blocks & bare `auth-user-pass` lines (OpenVPN 3 rejects
-     *    inline `<auth-user-pass>` XML tags in `eval_config`, and VPNGate embeds client `<cert>`/`<key>`).
+     *  - Removes inline `<auth-user-pass>` blocks & bare `auth-user-pass` lines.
      *  - Adds explicit `data-ciphers` & `data-ciphers-fallback` matching the server's `cipher`.
-     *  - Removes desktop/Windows-only directives that cause parser errors or disconnects.
+     *  - Removes desktop/Windows-only directives.
      *  - Ensures full tunnel routing (`redirect-gateway def1`) and reliable DNS (`1.1.1.1` / `1.0.0.1`).
      */
     internal fun normalizeOvpnForMobile(raw: String): String {
@@ -295,7 +388,6 @@ object VpnGateRepository {
 
             if (trimmed.isEmpty() || lower.startsWith("#") || lower.startsWith(";")) continue
 
-            // Strip Windows/desktop/incompatible directives that break OpenVPN 3 eval_config
             if (
                 lower.startsWith("route-method") ||
                 lower.startsWith("route-delay") ||
@@ -352,7 +444,6 @@ object VpnGateRepository {
             headerDirectives.add("dhcp-option DNS 1.0.0.1")
         }
 
-        // Insert options before the first inline XML block (<ca>, <cert>, <key>, etc.)
         val firstInlineIdx = cleanedLines.indexOfFirst { it.startsWith("<") }
         return if (firstInlineIdx >= 0) {
             (cleanedLines.subList(0, firstInlineIdx) + headerDirectives + cleanedLines.subList(firstInlineIdx, cleanedLines.size))

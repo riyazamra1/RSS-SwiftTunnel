@@ -21,38 +21,48 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,6 +101,7 @@ import com.example.ui.theme.SwiftTheme
 import com.example.viewmodel.VpnUiState
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConnectionScreen(
     uiState: VpnUiState,
@@ -98,6 +109,7 @@ fun ConnectionScreen(
     onDisconnectClick: () -> Unit,
     onCancelConnection: () -> Unit,
     onQuickSelectCountry: (String) -> Unit,
+    onRefreshCountries: () -> Unit = {},
     onServerClick: () -> Unit,
     onRefreshIpClick: () -> Unit,
     onToggleTheme: () -> Unit,
@@ -141,18 +153,6 @@ fun ConnectionScreen(
         label = "spinAngle"
     )
 
-    val ipLocationText = buildString {
-        if (uiState.publicCity.isNotBlank()) append(uiState.publicCity)
-        if (uiState.publicCity.isNotBlank() && uiState.publicCountry.isNotBlank()) append(", ")
-        if (uiState.publicCountry.isNotBlank()) append(uiState.publicCountry)
-    }.ifBlank {
-        when {
-            uiState.publicIpAddress == "Offline" -> "No internet connection"
-            uiState.isFetchingIp -> "Detecting exit location..."
-            else -> "Location unavailable"
-        }
-    }
-
     val activeCountryGroup = uiState.selectedCountryGroup
     val isCountryMode = uiState.selectedCountryCode.isNotBlank()
     val inferredProfileCountry = profile?.let {
@@ -162,6 +162,70 @@ fun ConnectionScreen(
             detectCountryFromName(it.name)
         }
     }
+
+    val exitMatchesLocal = uiState.localCountryCode.isNotBlank() &&
+        uiState.publicCountryCode.equals(uiState.localCountryCode, ignoreCase = true)
+
+    val topCardFlag: String
+    val topCardTitle: String
+    val topCardSubtitle: String
+    when {
+        isConnected && isCountryMode -> {
+            val confirmedOtherCountry = uiState.publicCountryCode.isNotBlank() &&
+                uiState.publicCountryCode.equals(uiState.selectedCountryCode, ignoreCase = true)
+            topCardFlag = countryCodeToFlag(uiState.selectedCountryCode)
+            topCardTitle = if (confirmedOtherCountry && uiState.publicCity.isNotBlank()) {
+                "${uiState.publicCity}, ${uiState.publicCountry.ifBlank { uiState.activeLocationDisplayName }}"
+            } else {
+                uiState.activeLocationDisplayName
+            }
+            topCardSubtitle = uiState.publicIsp.ifBlank { "OpenVPN • Encrypted Tunnel" }
+        }
+        isConnected && !isCountryMode -> {
+            val profileNonLocalCode = inferredProfileCountry?.second
+                ?.takeIf { it.isNotBlank() && !it.equals(uiState.localCountryCode, ignoreCase = true) }
+            val profileNonLocalLabel = inferredProfileCountry?.first
+                ?.takeIf { it.isNotBlank() && !it.contains("Anycast", ignoreCase = true) && !it.equals(uiState.localCountryName, ignoreCase = true) }
+            when {
+                uiState.publicCountryCode.isNotBlank() && !exitMatchesLocal -> {
+                    topCardFlag = countryCodeToFlag(uiState.publicCountryCode)
+                    topCardTitle = buildString {
+                        if (uiState.publicCity.isNotBlank()) append(uiState.publicCity)
+                        if (uiState.publicCity.isNotBlank() && uiState.publicCountry.isNotBlank()) append(", ")
+                        append(uiState.publicCountry.ifBlank { uiState.publicCountryCode })
+                    }
+                    topCardSubtitle = uiState.publicIsp.ifBlank { "WireGuard • Encrypted Tunnel" }
+                }
+                profileNonLocalCode != null && profileNonLocalLabel != null -> {
+                    topCardFlag = countryCodeToFlag(profileNonLocalCode)
+                    topCardTitle = profileNonLocalLabel
+                    topCardSubtitle = uiState.publicIsp.ifBlank { "WireGuard • Connected" }
+                }
+                else -> {
+                    // Never show the user's local country when VPN is connected
+                    topCardFlag = "⚡"
+                    topCardTitle = "Protected Edge (Private IP)"
+                    topCardSubtitle = uiState.publicIsp.ifBlank { "Encrypted Tunnel" } + " • Tap Location to switch country"
+                }
+            }
+        }
+        else -> {
+            topCardFlag = countryCodeToFlag(uiState.publicCountryCode)
+            topCardTitle = buildString {
+                if (uiState.publicCity.isNotBlank()) append(uiState.publicCity)
+                if (uiState.publicCity.isNotBlank() && uiState.publicCountry.isNotBlank()) append(", ")
+                if (uiState.publicCountry.isNotBlank()) append(uiState.publicCountry)
+            }.ifBlank {
+                when {
+                    uiState.publicIpAddress == "Offline" -> "No internet connection"
+                    uiState.isFetchingIp -> "Detecting location..."
+                    else -> "Location unavailable"
+                }
+            }
+            topCardSubtitle = uiState.publicIsp
+        }
+    }
+
     val locationFlag = if (isCountryMode) {
         countryCodeToFlag(uiState.selectedCountryCode)
     } else {
@@ -171,13 +235,15 @@ fun ConnectionScreen(
     val locationTitle = uiState.activeLocationDisplayName
     val locationSubtitle = when {
         isCountryMode && activeCountryGroup != null ->
-            "Max Speed • ${activeCountryGroup.bestSpeedMbps} Mbps (${activeCountryGroup.serverCount} relays)"
+            "Change Country • ${activeCountryGroup.bestSpeedMbps} Mbps (${activeCountryGroup.serverCount} relays)"
         isCountryMode ->
             "Country VPN • Always Max Speed"
-        profile == null -> "Nearest Edge • Smart local routing"
+        uiState.countryGroups.isNotEmpty() ->
+            "Hides IP • ${uiState.countryGroups.size} countries ready (tap to switch)"
+        profile == null -> "Hides IP • Tap to choose a country"
         inferredProfileCountry?.first?.isNotBlank() == true -> {
             if (inferredProfileCountry.first.contains("Anycast", ignoreCase = true)) {
-                "Nearest Edge • Smart local routing"
+                "Hides IP • Tap to choose a country"
             } else {
                 "${inferredProfileCountry.first} • ${profile.endpoint}"
             }
@@ -185,13 +251,27 @@ fun ConnectionScreen(
         else -> "${profile.endpoint} • Tap to switch"
     }
 
-    var countryDropdownExpanded by remember { mutableStateOf(false) }
-    val sortedCountries = remember(uiState.countryGroups, uiState.favoriteCountryCodes, uiState.selectedCountryCode) {
-        uiState.countryGroups.sortedWith(
-            compareByDescending<com.example.model.CountryLocationGroup> { uiState.favoriteCountryCodes.contains(it.countryCode) }
-                .thenByDescending { it.bestSpeedMbps }
-                .thenBy { it.bestPingMs ?: Int.MAX_VALUE }
-        )
+    var countrySheetOpen by remember { mutableStateOf(false) }
+    var sheetSearchQuery by remember { mutableStateOf("") }
+    val sortedCountries = remember(uiState.countryGroups, uiState.favoriteCountryCodes, uiState.selectedCountryCode, sheetSearchQuery) {
+        val q = sheetSearchQuery.trim()
+        uiState.countryGroups
+            .filter { g ->
+                q.isEmpty() ||
+                    g.countryName.contains(q, ignoreCase = true) ||
+                    g.countryCode.contains(q, ignoreCase = true)
+            }
+            .sortedWith(
+                compareByDescending<com.example.model.CountryLocationGroup> { uiState.favoriteCountryCodes.contains(it.countryCode) }
+                    .thenByDescending { it.bestSpeedMbps }
+                    .thenBy { it.bestPingMs ?: Int.MAX_VALUE }
+            )
+    }
+
+    LaunchedEffect(countrySheetOpen) {
+        if (countrySheetOpen && uiState.countryGroups.isEmpty() && !uiState.isLoadingCountries) {
+            onRefreshCountries()
+        }
     }
 
     Column(
@@ -343,7 +423,7 @@ fun ConnectionScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = countryCodeToFlag(uiState.publicCountryCode),
+                                text = topCardFlag,
                                 fontSize = 24.sp
                             )
                         }
@@ -351,19 +431,19 @@ fun ConnectionScreen(
                     Spacer(modifier = Modifier.width(RssSpacing.sm))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isConnected) "TUNNEL EXIT LOCATION" else "CURRENT LOCATION (DIRECT)",
+                            text = if (isConnected) "CONNECTED LOCATION" else "CURRENT LOCATION (DIRECT)",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isConnected) SwiftTheme.colors.success else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = ipLocationText,
+                            text = topCardTitle,
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (uiState.publicIsp.isNotBlank()) {
+                        if (topCardSubtitle.isNotBlank()) {
                             Text(
-                                text = uiState.publicIsp,
+                                text = topCardSubtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -607,196 +687,329 @@ fun ConnectionScreen(
 
         Spacer(modifier = Modifier.height(RssSpacing.md))
 
-        // Direct Country Dropdown Selector in Dashboard
-        Box(modifier = Modifier.fillMaxWidth()) {
-            RssCard(
-                onClick = { countryDropdownExpanded = true },
-                contentPadding = PaddingValues(horizontal = RssSpacing.md, vertical = 14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("server_select_card")
+        // Direct Country Picker Trigger Card (opens full scrollable bottom sheet)
+        RssCard(
+            onClick = { countrySheetOpen = true },
+            contentPadding = PaddingValues(horizontal = RssSpacing.md, vertical = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("server_select_card")
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Surface(
-                            shape = RssShapes.tile,
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
-                            modifier = Modifier.size(42.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(text = locationFlag, fontSize = 22.sp)
-                            }
-                        }
-                        Spacer(modifier = Modifier.width(RssSpacing.sm))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "COUNTRY / LOCATION (TAP TO SELECT)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = locationTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (uiState.isLoadingCountries && uiState.countryGroups.isEmpty()) {
-                                    "Loading live countries..."
-                                } else {
-                                    locationSubtitle
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Surface(
+                        shape = RssShapes.tile,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(text = locationFlag, fontSize = 22.sp)
                         }
                     }
-                    Icon(
-                        imageVector = Icons.Filled.ArrowDropDown,
-                        contentDescription = "Open country list dropdown",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(26.dp)
-                    )
+                    Spacer(modifier = Modifier.width(RssSpacing.sm))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (uiState.countryGroups.isNotEmpty()) {
+                                "COUNTRY / LOCATION (${uiState.countryGroups.size} AVAILABLE)"
+                            } else {
+                                "COUNTRY / LOCATION (TAP TO CHANGE)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = locationTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (uiState.isLoadingCountries && uiState.countryGroups.isEmpty()) {
+                                "Loading live countries..."
+                            } else {
+                                locationSubtitle
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
+                Icon(
+                    imageVector = Icons.Filled.ArrowDropDown,
+                    contentDescription = "Open country list",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(26.dp)
+                )
             }
+        }
 
-            DropdownMenu(
-                expanded = countryDropdownExpanded,
-                onDismissRequest = { countryDropdownExpanded = false },
-                modifier = Modifier
-                    .fillMaxWidth(0.9f)
-                    .testTag("country_dropdown_menu")
+        if (countrySheetOpen) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { countrySheetOpen = false },
+                sheetState = sheetState,
+                containerColor = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.testTag("country_picker_sheet")
             ) {
-                DropdownMenuItem(
-                    text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.76f)
+                        .padding(horizontal = RssSpacing.md)
+                        .padding(bottom = RssSpacing.md)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Choose Location",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Select a country to change your IP country",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = onRefreshCountries,
+                            enabled = !uiState.isLoadingCountries,
+                            modifier = Modifier.testTag("sheet_refresh_countries_button")
+                        ) {
+                            if (uiState.isLoadingCountries) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = "Refresh countries",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(RssSpacing.sm))
+
+                    OutlinedTextField(
+                        value = sheetSearchQuery,
+                        onValueChange = { sheetSearchQuery = it },
+                        placeholder = { Text("Search country (e.g. Japan, Singapore, UK)") },
+                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (sheetSearchQuery.isNotEmpty()) {
+                                IconButton(onClick = { sheetSearchQuery = "" }) {
+                                    Icon(Icons.Filled.Clear, contentDescription = "Clear search")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RssShapes.button,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("country_sheet_search_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(RssSpacing.sm))
+
+                    // Auto Fastest (Privacy / Same Country) option
+                    Surface(
+                        onClick = {
+                            countrySheetOpen = false
+                            sheetSearchQuery = ""
+                            onQuickSelectCountry("")
+                        },
+                        shape = RssShapes.card,
+                        color = if (!isCountryMode) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        else MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+                        border = BorderStroke(
+                            RssSizes.borderThin,
+                            if (!isCountryMode) MaterialTheme.colorScheme.primary else SwiftTheme.colors.cardBorder
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = RssSpacing.sm, vertical = 12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "⚡ Auto Fastest (Smart Edge)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "Nearest high-speed node",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Text(text = "⚡", fontSize = 20.sp)
+                                Spacer(modifier = Modifier.width(RssSpacing.sm))
+                                Column {
+                                    Text(
+                                        text = "Auto Fastest (Privacy • Same Country)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Hides your IP • Keeps nearest country for max speed",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                             if (!isCountryMode) {
                                 Icon(
                                     Icons.Filled.CheckCircle,
                                     contentDescription = "Selected",
                                     tint = SwiftTheme.colors.success,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
-                    },
-                    onClick = {
-                        countryDropdownExpanded = false
-                        onQuickSelectCountry("")
                     }
-                )
 
-                HorizontalDivider(color = SwiftTheme.colors.cardBorder.copy(alpha = 0.6f))
+                    Spacer(modifier = Modifier.height(RssSpacing.sm))
 
-                if (sortedCountries.isEmpty()) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = if (uiState.isLoadingCountries) {
-                                    "Loading live country servers..."
-                                } else {
-                                    "Tap to load country list..."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        },
-                        onClick = {
-                            countryDropdownExpanded = false
-                            onServerClick()
-                        }
+                    Text(
+                        text = "CHANGE COUNTRY (OPENVPN • ${uiState.countryGroups.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold
                     )
-                } else {
-                    sortedCountries.forEach { group ->
-                        val flag = countryCodeToFlag(group.countryCode)
-                        val selected = uiState.selectedCountryCode == group.countryCode
-                        DropdownMenuItem(
-                            text = {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text(text = flag, fontSize = 18.sp)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Column {
-                                            Text(
-                                                text = group.countryName,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = "Max ${group.bestSpeedMbps} Mbps • ${group.serverCount} relays",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    }
-                                    if (selected) {
-                                        Icon(
-                                            Icons.Filled.CheckCircle,
-                                            contentDescription = "Active",
-                                            tint = SwiftTheme.colors.success,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    } else if (group.bestPingMs != null) {
-                                        Text(
-                                            text = "${group.bestPingMs}ms",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    when {
+                        uiState.countryGroups.isEmpty() && uiState.isLoadingCountries -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(160.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    CircularProgressIndicator(modifier = Modifier.size(30.dp))
+                                    Spacer(modifier = Modifier.height(RssSpacing.xs))
+                                    Text(
+                                        text = "Loading live country servers...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        uiState.countryGroups.isEmpty() -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = uiState.countryLoadError ?: "Could not load country list",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    Spacer(modifier = Modifier.height(RssSpacing.sm))
+                                    Button(onClick = onRefreshCountries) {
+                                        Text("Retry Loading Countries")
                                     }
                                 }
-                            },
-                            onClick = {
-                                countryDropdownExpanded = false
-                                onQuickSelectCountry(group.countryCode)
                             }
-                        )
-                    }
-                    HorizontalDivider(color = SwiftTheme.colors.cardBorder.copy(alpha = 0.6f))
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "Search / All Countries (${sortedCountries.size}) →",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        },
-                        onClick = {
-                            countryDropdownExpanded = false
-                            onServerClick()
                         }
-                    )
+                        else -> {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                items(sortedCountries, key = { it.countryCode }) { group ->
+                                    val flag = countryCodeToFlag(group.countryCode)
+                                    val selected = uiState.selectedCountryCode == group.countryCode
+                                    Surface(
+                                        onClick = {
+                                            countrySheetOpen = false
+                                            sheetSearchQuery = ""
+                                            onQuickSelectCountry(group.countryCode)
+                                        },
+                                        shape = RssShapes.tile,
+                                        color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                        else MaterialTheme.colorScheme.background.copy(alpha = 0.5f),
+                                        border = BorderStroke(
+                                            RssSizes.borderThin,
+                                            if (selected) MaterialTheme.colorScheme.primary else SwiftTheme.colors.cardBorder.copy(alpha = 0.7f)
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = RssSpacing.sm, vertical = 12.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text(text = flag, fontSize = 20.sp)
+                                                Spacer(modifier = Modifier.width(10.dp))
+                                                Column {
+                                                    Text(
+                                                        text = group.countryName,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "Max ${group.bestSpeedMbps} Mbps • ${group.serverCount} relays",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            }
+                                            if (selected) {
+                                                Icon(
+                                                    Icons.Filled.CheckCircle,
+                                                    contentDescription = "Active",
+                                                    tint = SwiftTheme.colors.success,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            } else if (group.bestPingMs != null) {
+                                                Text(
+                                                    text = "${group.bestPingMs} ms",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                item {
+                                    TextButton(
+                                        onClick = {
+                                            countrySheetOpen = false
+                                            sheetSearchQuery = ""
+                                            onServerClick()
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Open Full Locations Tab →")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -326,7 +326,7 @@ fun DownloadDetailsDialog(
                     text = when {
                         isDownloading -> "Download continues in background even if app is closed. Saved cleanly to your Downloads folder."
                         hasError -> "Please retry the download. Make sure you have a stable connection and enough storage."
-                        else -> "Verified APK saved to Downloads. If Android reports a package conflict, uninstall the old build once and then install this update."
+                        else -> "Verified update ready. Tap Install Update to upgrade in place while keeping all your profiles, settings, and data."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

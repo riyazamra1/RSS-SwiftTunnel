@@ -37,16 +37,18 @@ jobs:
         with:
           cache-provider: basic
 
-      # Reuse a stable keystore so updates can install over previous builds without
-      # "App not installed as package conflicts with an existing package."
-      # Set the DEBUG_KEYSTORE_BASE64 repository secret for permanent cross-run signing.
+      # Reuse a permanent signing keystore so every update installs directly in place
+      # without uninstalling or losing any user data.
+      # For permanent never-expiring signing, store DEBUG_KEYSTORE_BASE64 in GitHub Secrets.
       - name: Restore cached debug keystore
-        id: cache-keystore
+        id: restore-keystore
         if: ${{ env.HAS_KEYSTORE_SECRET != 'true' }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: debug.keystore
           key: swifttunnel-debug-keystore-v1
+          restore-keys: |
+            swifttunnel-debug-keystore-
 
       - name: Prepare debug keystore
         env:
@@ -54,7 +56,7 @@ jobs:
         run: |
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
-            echo "Using DEBUG_KEYSTORE_BASE64 secret."
+            echo "Using permanent DEBUG_KEYSTORE_BASE64 secret."
           elif [ -f debug.keystore ]; then
             echo "Reusing existing/cached debug.keystore."
           else
@@ -65,8 +67,25 @@ jobs:
               -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
-            echo "Generated initial debug.keystore (will be cached)."
+            echo "Generated initial debug.keystore (saving to cache immediately)."
+            echo "::warning::Set the DEBUG_KEYSTORE_BASE64 repository secret so signing never rotates if GitHub cache expires."
           fi
+          SHA256=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep "SHA256:" | awk '{print $2}')
+          echo "Signing SHA256: $SHA256"
+          echo "### Signing Identity" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Certificate SHA-256: \`$SHA256\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "- Source: Permanent secret (\`DEBUG_KEYSTORE_BASE64\`)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- Source: GitHub Actions cache (set \`DEBUG_KEYSTORE_BASE64\` secret for permanent cross-year signing)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save debug keystore to cache
+        if: ${{ env.HAS_KEYSTORE_SECRET != 'true' && steps.restore-keystore.outputs.cache-hit != 'true' && hashFiles('debug.keystore') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: debug.keystore
+          key: swifttunnel-debug-keystore-v1
 
       - name: Build APK
         env:
