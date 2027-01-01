@@ -109,7 +109,7 @@ object VpnGateRepository {
      * Races all live endpoints in parallel and returns immediately on the FIRST valid
      * country directory received, cancelling the remaining downloads to save mobile data.
      */
-    suspend fun fetchCountryGroups(context: Context? = null): Result<List<CountryLocationGroup>> =
+    suspend fun fetchCountryGroups(context: Context? = null, allowCachedFallback: Boolean = true): Result<List<CountryLocationGroup>> =
         withContext(Dispatchers.IO) {
             var lastError: Throwable? = null
 
@@ -161,15 +161,14 @@ object VpnGateRepository {
                 cachedGroups = merged
                 saveCacheToDisk(context, winner.first)
                 Result.success(merged)
-            } else if (cachedGroups.isNotEmpty()) {
+            } else if (allowCachedFallback && cachedGroups.isNotEmpty()) {
                 Result.success(cachedGroups)
-            } else {
+            } else if (allowCachedFallback) {
                 val disk = if (context != null) loadCachedGroupsFromDisk(context) else emptyList()
-                if (disk.isNotEmpty()) {
-                    Result.success(disk)
-                } else {
-                    Result.failure(lastError ?: IOException("Unable to reach server directory"))
-                }
+                if (disk.isNotEmpty()) Result.success(disk)
+                else Result.failure(lastError ?: IOException("Unable to reach live VPN server directory"))
+            } else {
+                Result.failure(lastError ?: IOException("Unable to reach live VPN server directory; cached relays were not used"))
             }
         }
 
