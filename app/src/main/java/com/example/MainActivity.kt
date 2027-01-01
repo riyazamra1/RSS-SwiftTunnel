@@ -45,7 +45,7 @@ class MainActivity : ComponentActivity() {
                         onDeleteProfile = viewModel::deleteProfile,
                         onToggleFavoriteProfile = viewModel::toggleFavoriteProfile,
                         onRefreshPings = viewModel::refreshPings,
-                        onRefreshIp = viewModel::refreshNetworkAndIp,
+                        onRefreshIp = { viewModel.refreshNetworkAndIp(forceFresh = true) },
                         onSearchQueryChanged = viewModel::setSearchQuery,
                         onStartSpeedTest = viewModel::startRealSpeedTest,
                         onRunSecurityAudit = viewModel::runRealSecurityAudit,
@@ -78,6 +78,28 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        cleanupNotificationIfDisconnected()
+    }
+
+    override fun onDestroy() {
+        cleanupNotificationIfDisconnected()
+        super.onDestroy()
+    }
+
+    private fun cleanupNotificationIfDisconnected() {
+        val wgUp = runCatching {
+            com.example.vpn.RealWireGuardManager.getInstance(applicationContext).isTunnelUp()
+        }.getOrDefault(false)
+        val ovpnUp = runCatching {
+            com.example.vpn.OpenVpnManager.getInstance(applicationContext).isTunnelUp()
+        }.getOrDefault(false)
+        if (!wgUp && !ovpnUp) {
+            com.example.vpn.TunnelKeepAliveService.stop(applicationContext)
         }
     }
 }

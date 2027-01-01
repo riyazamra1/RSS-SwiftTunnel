@@ -244,12 +244,12 @@ fun RssMetricTile(
         modifier = modifier
     ) {
         Row(
-            modifier = Modifier.padding(RssSpacing.sm),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = RssSpacing.sm),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (icon != null) {
-                RssIconBadge(icon = icon, tone = tone, size = RssSizes.iconBoxSm)
-                Spacer(modifier = Modifier.width(10.dp))
+                RssIconBadge(icon = icon, tone = tone, size = 28.dp)
+                Spacer(modifier = Modifier.width(6.dp))
             }
             Column(
                 horizontalAlignment = if (icon == null) Alignment.CenterHorizontally else Alignment.Start,
@@ -269,14 +269,17 @@ fun RssMetricTile(
                             fontWeight = FontWeight.Bold
                         ),
                         color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false
                     )
                     if (unit.isNotEmpty()) {
                         Spacer(modifier = Modifier.width(3.dp))
                         Text(
                             text = unit,
                             style = MaterialTheme.typography.labelSmall,
-                            color = accent
+                            color = accent,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }

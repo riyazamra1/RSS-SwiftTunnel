@@ -11,13 +11,16 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 /**
- * Fetches live, real multi-country OpenVPN servers from VPNGate and uncensored
- * CDN/GitHub mirrors (when mobile ISPs reset direct vpngate.net connections),
- * merges them, and automatically ranks each country's relays by highest speed.
+ * Fetches live, real multi-country OpenVPN servers from VPNGate and mirrors
+ * (when mobile ISPs reset direct vpngate.net connections), merges them,
+ * normalizes .ovpn configs for OpenVPN 3 Android compatibility, and probes
+ * TCP reachability so dead relays are skipped immediately.
  */
 object VpnGateRepository {
 
@@ -75,6 +78,77 @@ object VpnGateRepository {
         }
     }
 
+    /**
+     * Probes TCP remotes in parallel to prioritize actually reachable relays over
+     * stale/dead high-speed entries from the feed. UDP relays are kept intact.
+     */
+    suspend fun pickFastestReachableServers(
+        servers: List<VpnGateServer>,
+        maxCandidates: Int = 5
+    ): List<VpnGateServer> = withContext(Dispatchers.IO) {
+        if (servers.isEmpty()) return@withContext emptyList()
+        val pool = servers.take(10)
+        val probeResults = coroutineScope {
+            pool.map { server ->
+                async {
+                    val endpoint = parseRemoteEndpoint(server.ovpnConfig)
+                    val isTcp = server.ovpnConfig.lineSequence().any { line ->
+                        val l = line.trim().lowercase()
+                        l.startsWith("proto tcp")
+                    }
+                    val reachable = if (isTcp && endpoint != null) {
+                        val ms = measureTcpReachabilityMs(endpoint.first, endpoint.second, timeoutMs = 2200)
+                        ms
+                    } else {
+                        // UDP cannot be reliably TCP-probed; keep in candidate pool
+                        0
+                    }
+                    Triple(server, reachable, isTcp)
+                }
+            }.awaitAll()
+        }
+
+        val reachableOnes = probeResults
+            .filter { it.second != null }
+            .sortedWith(
+                compareBy<Triple<VpnGateServer, Int?, Boolean>> { if (it.third) 0 else 1 }
+                    .thenByDescending { it.first.speedMbps }
+                    .thenBy { it.second ?: Int.MAX_VALUE }
+            )
+            .map { it.first }
+
+        return@withContext if (reachableOnes.isNotEmpty()) {
+            reachableOnes.take(maxCandidates)
+        } else {
+            // Fall back to top ranked servers if network blocks raw TCP probes
+            pool.take(maxCandidates)
+        }
+    }
+
+    internal fun parseRemoteEndpoint(ovpn: String): Pair<String, Int>? {
+        for (line in ovpn.lineSequence()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size >= 3 && parts[0].equals("remote", ignoreCase = true)) {
+                val host = parts[1].trim()
+                val port = parts[2].trim().toIntOrNull() ?: continue
+                if (host.isNotBlank() && port in 1..65535) return host to port
+            }
+        }
+        return null
+    }
+
+    private fun measureTcpReachabilityMs(host: String, port: Int, timeoutMs: Int): Int? {
+        return try {
+            val start = System.nanoTime()
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+            }
+            ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun fetchCsvFromUrl(url: String, client: OkHttpClient): Result<List<VpnGateServer>> {
         return try {
             val req = Request.Builder()
@@ -121,7 +195,7 @@ object VpnGateRepository {
                     compareByDescending<VpnGateServer> { it.speedMbps }
                         .thenBy { it.pingMs ?: Int.MAX_VALUE }
                         .thenByDescending { it.score }
-                ).take(5)
+                ).take(8)
                 CountryLocationGroup(
                     countryCode = code,
                     countryName = ranked.first().countryName,
@@ -184,31 +258,107 @@ object VpnGateRepository {
         return servers
     }
 
-    private fun normalizeOvpnForMobile(raw: String): String {
-        val filtered = raw.lineSequence()
-            .filterNot { line ->
-                val l = line.trim().lowercase()
-                l.startsWith("#") ||
-                    l.startsWith(";") ||
-                    l.isEmpty() ||
-                    l.startsWith("route-method") ||
-                    l.startsWith("route-delay") ||
-                    l.startsWith("block-outside-dns")
+    /**
+     * Normalizes VPNGate .ovpn configs strictly for OpenVPN 3 C++ (`libovpn3.so`) on Android:
+     *  - Removes inline `<auth-user-pass>` blocks & bare `auth-user-pass` lines (OpenVPN 3 rejects
+     *    inline `<auth-user-pass>` XML tags in `eval_config`, and VPNGate embeds client `<cert>`/`<key>`).
+     *  - Adds explicit `data-ciphers` & `data-ciphers-fallback` matching the server's `cipher`.
+     *  - Removes desktop/Windows-only directives that cause parser errors or disconnects.
+     *  - Ensures full tunnel routing (`redirect-gateway def1`) and reliable DNS (`1.1.1.1` / `1.0.0.1`).
+     */
+    internal fun normalizeOvpnForMobile(raw: String): String {
+        val normalizedNewlines = raw.replace("\r\n", "\n").replace("\r", "\n")
+        var insideAuthUserPassBlock = false
+        var detectedCipher: String? = null
+        var hasClient = false
+        var hasDev = false
+        var hasDataCiphers = false
+        var hasDataCiphersFallback = false
+        var hasRedirectGateway = false
+        var hasDnsOption = false
+
+        val cleanedLines = mutableListOf<String>()
+        for (rawLine in normalizedNewlines.lineSequence()) {
+            val trimmed = rawLine.trim()
+            val lower = trimmed.lowercase()
+
+            if (lower == "<auth-user-pass>") {
+                insideAuthUserPassBlock = true
+                continue
             }
-            .joinToString("\n")
-        return buildString {
-            append(filtered)
-            if (!filtered.contains("redirect-gateway")) {
-                appendLine()
-                append("redirect-gateway def1")
+            if (insideAuthUserPassBlock) {
+                if (lower == "</auth-user-pass>") {
+                    insideAuthUserPassBlock = false
+                }
+                continue
             }
-            if (!filtered.contains("<auth-user-pass>")) {
-                appendLine()
-                appendLine("<auth-user-pass>")
-                appendLine("vpn")
-                appendLine("vpn")
-                append("</auth-user-pass>")
+
+            if (trimmed.isEmpty() || lower.startsWith("#") || lower.startsWith(";")) continue
+
+            // Strip Windows/desktop/incompatible directives that break OpenVPN 3 eval_config
+            if (
+                lower.startsWith("route-method") ||
+                lower.startsWith("route-delay") ||
+                lower.startsWith("block-outside-dns") ||
+                lower.startsWith("register-dns") ||
+                lower.startsWith("setenv ") ||
+                lower.startsWith("explicit-exit-notify") ||
+                lower.startsWith("auth-user-pass") ||
+                lower.startsWith("auth-nocache") ||
+                lower.startsWith("askpass") ||
+                lower.startsWith("management") ||
+                lower.startsWith("log ") ||
+                lower.startsWith("log-append") ||
+                lower.startsWith("script-security") ||
+                lower.startsWith("up ") ||
+                lower.startsWith("down ")
+            ) {
+                continue
             }
+
+            when {
+                lower == "client" -> hasClient = true
+                lower.startsWith("dev ") -> hasDev = true
+                lower.startsWith("cipher ") -> {
+                    detectedCipher = trimmed.substringAfter(" ").trim().uppercase().takeIf { it.isNotBlank() }
+                }
+                lower.startsWith("data-ciphers-fallback ") -> hasDataCiphersFallback = true
+                lower.startsWith("data-ciphers ") -> hasDataCiphers = true
+                lower.startsWith("redirect-gateway") -> hasRedirectGateway = true
+                lower.startsWith("dhcp-option dns") -> hasDnsOption = true
+            }
+
+            cleanedLines.add(trimmed)
+        }
+
+        val fallbackCipher = detectedCipher ?: "AES-128-CBC"
+        val cipherList = buildList {
+            add("AES-256-GCM")
+            add("AES-128-GCM")
+            add("CHACHA20-POLY1305")
+            add(fallbackCipher)
+            add("AES-128-CBC")
+            add("AES-256-CBC")
+        }.distinct().joinToString(":")
+
+        val headerDirectives = mutableListOf<String>()
+        if (!hasClient) headerDirectives.add("client")
+        if (!hasDev) headerDirectives.add("dev tun")
+        if (!hasDataCiphers) headerDirectives.add("data-ciphers $cipherList")
+        if (!hasDataCiphersFallback) headerDirectives.add("data-ciphers-fallback $fallbackCipher")
+        if (!hasRedirectGateway) headerDirectives.add("redirect-gateway def1")
+        if (!hasDnsOption) {
+            headerDirectives.add("dhcp-option DNS 1.1.1.1")
+            headerDirectives.add("dhcp-option DNS 1.0.0.1")
+        }
+
+        // Insert options before the first inline XML block (<ca>, <cert>, <key>, etc.)
+        val firstInlineIdx = cleanedLines.indexOfFirst { it.startsWith("<") }
+        return if (firstInlineIdx >= 0) {
+            (cleanedLines.subList(0, firstInlineIdx) + headerDirectives + cleanedLines.subList(firstInlineIdx, cleanedLines.size))
+                .joinToString("\n")
+        } else {
+            (cleanedLines + headerDirectives).joinToString("\n")
         }
     }
 

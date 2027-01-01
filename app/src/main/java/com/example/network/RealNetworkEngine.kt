@@ -2,6 +2,7 @@ package com.example.network
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import com.example.model.SecurityCheckItem
 import com.example.model.SecurityCheckStatus
@@ -9,6 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -110,185 +113,212 @@ object RealNetworkEngine {
         }
     }
 
-    suspend fun fetchPublicIp(): Result<String> = withContext(Dispatchers.IO) {
-        val urls = listOf(
-            "https://api.ipify.org",
-            "https://icanhazip.com",
-            "https://checkip.amazonaws.com",
-            "https://ifconfig.me/ip"
-        )
-        var lastError: Throwable? = null
-        for (url in urls) {
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
-                    .get()
-                    .build()
-                shortTimeoutClient.newCall(req).execute().use { resp ->
+    private fun findActiveVpnNetwork(context: Context?): Network? {
+        if (context == null) return null
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+            val active = cm.activeNetwork
+            if (active != null && cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+                return active
+            }
+            @Suppress("DEPRECATION")
+            cm.allNetworks.firstOrNull { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+        }.getOrNull()
+    }
+
+    private fun createClientForIpLookup(context: Context?, forceFresh: Boolean): OkHttpClient {
+        if (!forceFresh && context == null) return shortTimeoutClient
+        if (forceFresh) {
+            runCatching { shortTimeoutClient.connectionPool.evictAll() }
+            runCatching { httpClient.connectionPool.evictAll() }
+        }
+        val vpnNet = findActiveVpnNetwork(context)
+        return OkHttpClient.Builder()
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(7, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .cache(null)
+            .retryOnConnectionFailure(false)
+            .apply {
+                if (vpnNet != null) {
+                    socketFactory(vpnNet.socketFactory)
+                    dns(object : Dns {
+                        override fun lookup(hostname: String): List<InetAddress> {
+                            return runCatching { vpnNet.getAllByName(hostname).toList() }
+                                .getOrElse { Dns.SYSTEM.lookup(hostname) }
+                        }
+                    })
+                }
+            }
+            .build()
+    }
+
+    private fun ipLookupRequest(url: String, acceptJson: Boolean = false): Request {
+        return Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
+            .header("Connection", "close")
+            .header("Cache-Control", "no-cache, no-store")
+            .apply {
+                if (acceptJson) header("Accept", "application/json")
+            }
+            .get()
+            .build()
+    }
+
+    suspend fun fetchPublicIp(context: Context? = null, forceFresh: Boolean = false): Result<String> =
+        withContext(Dispatchers.IO) {
+            val client = createClientForIpLookup(context, forceFresh)
+            val urls = listOf(
+                "https://api.ipify.org",
+                "https://icanhazip.com",
+                "https://checkip.amazonaws.com",
+                "https://ifconfig.me/ip"
+            )
+            var lastError: Throwable? = null
+            for (url in urls) {
+                try {
+                    client.newCall(ipLookupRequest(url)).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val ip = resp.body?.string()?.trim().orEmpty()
+                            if (ip.isNotBlank() && ip.length <= 45) {
+                                return@withContext Result.success(ip)
+                            }
+                        }
+                    }
+                } catch (e: Throwable) {
+                    lastError = e
+                }
+            }
+            Result.failure(lastError ?: IOException("Unable to reach public IP service"))
+        }
+
+    suspend fun fetchPublicIpGeo(context: Context? = null, forceFresh: Boolean = false): Result<PublicIpGeoInfo> =
+        withContext(Dispatchers.IO) {
+            val client = createClientForIpLookup(context, forceFresh)
+
+            // 1. ipinfo.io (very fast, rarely blocks mobile carrier IPs)
+            runCatching {
+                client.newCall(ipLookupRequest("https://ipinfo.io/json", acceptJson = true)).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val ip = resp.body?.string()?.trim().orEmpty()
-                        if (ip.isNotBlank() && ip.length <= 45) {
-                            return@withContext Result.success(ip)
+                        val obj = JSONObject(resp.body?.string().orEmpty())
+                        val ip = obj.optString("ip").trim()
+                        if (ip.isNotBlank()) {
+                            val cc = obj.optString("country").trim().uppercase()
+                            val countryName = if (cc.length == 2) {
+                                Locale("", cc).displayCountry.ifBlank { cc }
+                            } else cc
+                            return@withContext Result.success(
+                                PublicIpGeoInfo(
+                                    ip = ip,
+                                    country = countryName,
+                                    countryCode = cc,
+                                    city = obj.optString("city").trim(),
+                                    isp = obj.optString("org").trim()
+                                )
+                            )
                         }
                     }
                 }
-            } catch (e: Throwable) {
-                lastError = e
             }
-        }
-        Result.failure(lastError ?: IOException("Unable to reach public IP service"))
-    }
 
-    suspend fun fetchPublicIpGeo(): Result<PublicIpGeoInfo> = withContext(Dispatchers.IO) {
-        // 1. ipinfo.io (very fast, rarely blocks mobile carrier IPs)
-        runCatching {
-            val req = Request.Builder()
-                .url("https://ipinfo.io/json")
-                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            shortTimeoutClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val obj = JSONObject(resp.body?.string().orEmpty())
-                    val ip = obj.optString("ip").trim()
-                    if (ip.isNotBlank()) {
-                        val cc = obj.optString("country").trim().uppercase()
-                        val countryName = if (cc.length == 2) {
-                            Locale("", cc).displayCountry.ifBlank { cc }
-                        } else cc
-                        return@withContext Result.success(
-                            PublicIpGeoInfo(
-                                ip = ip,
-                                country = countryName,
-                                countryCode = cc,
-                                city = obj.optString("city").trim(),
-                                isp = obj.optString("org").trim()
+            // 2. ipwho.is
+            runCatching {
+                client.newCall(ipLookupRequest("https://ipwho.is/", acceptJson = true)).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val obj = JSONObject(resp.body?.string().orEmpty())
+                        val success = obj.optBoolean("success", true)
+                        val ip = obj.optString("ip").trim()
+                        if (success && ip.isNotBlank()) {
+                            val conn = obj.optJSONObject("connection")
+                            return@withContext Result.success(
+                                PublicIpGeoInfo(
+                                    ip = ip,
+                                    country = obj.optString("country").trim(),
+                                    countryCode = obj.optString("country_code").trim().uppercase(),
+                                    city = obj.optString("city").trim(),
+                                    isp = conn?.optString("isp")?.trim().orEmpty()
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
-        }
 
-        // 2. ipwho.is
-        runCatching {
-            val req = Request.Builder()
-                .url("https://ipwho.is/")
-                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            shortTimeoutClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val obj = JSONObject(resp.body?.string().orEmpty())
-                    val success = obj.optBoolean("success", true)
-                    val ip = obj.optString("ip").trim()
-                    if (success && ip.isNotBlank()) {
-                        val conn = obj.optJSONObject("connection")
-                        return@withContext Result.success(
-                            PublicIpGeoInfo(
-                                ip = ip,
-                                country = obj.optString("country").trim(),
-                                countryCode = obj.optString("country_code").trim().uppercase(),
-                                city = obj.optString("city").trim(),
-                                isp = conn?.optString("isp")?.trim().orEmpty()
+            // 3. freeipapi.com
+            runCatching {
+                client.newCall(ipLookupRequest("https://freeipapi.com/api/json", acceptJson = true)).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val obj = JSONObject(resp.body?.string().orEmpty())
+                        val ip = obj.optString("ipAddress").trim()
+                        if (ip.isNotBlank()) {
+                            val cc = obj.optString("countryCode").trim().uppercase()
+                            return@withContext Result.success(
+                                PublicIpGeoInfo(
+                                    ip = ip,
+                                    country = obj.optString("countryName").trim(),
+                                    countryCode = cc,
+                                    city = obj.optString("cityName").trim()
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
-        }
 
-        // 3. freeipapi.com
-        runCatching {
-            val req = Request.Builder()
-                .url("https://freeipapi.com/api/json")
-                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            shortTimeoutClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val obj = JSONObject(resp.body?.string().orEmpty())
-                    val ip = obj.optString("ipAddress").trim()
-                    if (ip.isNotBlank()) {
-                        val cc = obj.optString("countryCode").trim().uppercase()
-                        return@withContext Result.success(
-                            PublicIpGeoInfo(
-                                ip = ip,
-                                country = obj.optString("countryName").trim(),
-                                countryCode = cc,
-                                city = obj.optString("cityName").trim()
+            // 4. ipapi.co
+            runCatching {
+                client.newCall(ipLookupRequest("https://ipapi.co/json/", acceptJson = true)).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val obj = JSONObject(resp.body?.string().orEmpty())
+                        val ip = obj.optString("ip").trim()
+                        if (ip.isNotBlank()) {
+                            return@withContext Result.success(
+                                PublicIpGeoInfo(
+                                    ip = ip,
+                                    country = obj.optString("country_name").trim(),
+                                    countryCode = obj.optString("country_code").trim().uppercase(),
+                                    city = obj.optString("city").trim(),
+                                    isp = obj.optString("org").trim()
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
-        }
 
-        // 4. ipapi.co
-        runCatching {
-            val req = Request.Builder()
-                .url("https://ipapi.co/json/")
-                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            shortTimeoutClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val obj = JSONObject(resp.body?.string().orEmpty())
-                    val ip = obj.optString("ip").trim()
-                    if (ip.isNotBlank()) {
-                        return@withContext Result.success(
-                            PublicIpGeoInfo(
-                                ip = ip,
-                                country = obj.optString("country_name").trim(),
-                                countryCode = obj.optString("country_code").trim().uppercase(),
-                                city = obj.optString("city").trim(),
-                                isp = obj.optString("org").trim()
+            // 5. 1.1.1.1 trace fallback (always gives IP + 2-letter country code without JSON API limits)
+            runCatching {
+                client.newCall(ipLookupRequest("https://1.1.1.1/cdn-cgi/trace")).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val lines = resp.body?.string().orEmpty().lineSequence()
+                            .mapNotNull { line ->
+                                val idx = line.indexOf('=')
+                                if (idx > 0) line.substring(0, idx) to line.substring(idx + 1).trim() else null
+                            }.toMap()
+                        val ip = lines["ip"].orEmpty()
+                        val cc = lines["loc"].orEmpty().uppercase()
+                        if (ip.isNotBlank()) {
+                            val countryName = if (cc.length == 2) {
+                                Locale("", cc).displayCountry.ifBlank { cc }
+                            } else ""
+                            return@withContext Result.success(
+                                PublicIpGeoInfo(
+                                    ip = ip,
+                                    country = countryName,
+                                    countryCode = cc
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
-        }
 
-        // 5. 1.1.1.1 trace fallback (always gives IP + 2-letter country code without JSON API limits)
-        runCatching {
-            val req = Request.Builder()
-                .url("https://1.1.1.1/cdn-cgi/trace")
-                .header("User-Agent", "Mozilla/5.0 (Android) RSS-SwiftTunnel/1.0")
-                .get()
-                .build()
-            shortTimeoutClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val lines = resp.body?.string().orEmpty().lineSequence()
-                        .mapNotNull { line ->
-                            val idx = line.indexOf('=')
-                            if (idx > 0) line.substring(0, idx) to line.substring(idx + 1).trim() else null
-                        }.toMap()
-                    val ip = lines["ip"].orEmpty()
-                    val cc = lines["loc"].orEmpty().uppercase()
-                    if (ip.isNotBlank()) {
-                        val countryName = if (cc.length == 2) {
-                            Locale("", cc).displayCountry.ifBlank { cc }
-                        } else ""
-                        return@withContext Result.success(
-                            PublicIpGeoInfo(
-                                ip = ip,
-                                country = countryName,
-                                countryCode = cc
-                            )
-                        )
-                    }
-                }
-            }
+            fetchPublicIp(context, forceFresh).map { ip -> PublicIpGeoInfo(ip = ip) }
         }
-
-        fetchPublicIp().map { ip -> PublicIpGeoInfo(ip = ip) }
-    }
 
     suspend fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 2500): Int? =
         withContext(Dispatchers.IO) {

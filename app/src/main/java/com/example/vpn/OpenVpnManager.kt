@@ -3,6 +3,7 @@ package com.example.vpn
 import android.content.Context
 import android.util.Log
 import com.example.model.VpnGateServer
+import com.example.model.countryCodeToFlag
 import com.tim.basevpn.vpn.api.VpnClientApiFactory
 import com.tim.basevpn.vpn.api.VpnClientApiHandle
 import com.tim.basevpn.vpn.api.VpnConfig
@@ -74,6 +75,11 @@ class OpenVpnManager private constructor(context: Context) {
                             status = state.status,
                             connectedSinceEpochMs = since
                         )
+                        if (state.status == VpnState.Status.DISCONNECTED &&
+                            !RealWireGuardManager.getInstance(appContext).isTunnelUp()
+                        ) {
+                            TunnelKeepAliveService.stop(appContext)
+                        }
                     }
                 }
             }
@@ -83,16 +89,17 @@ class OpenVpnManager private constructor(context: Context) {
 
     fun isTunnelUp(): Boolean = _session.value.isUp
 
-    suspend fun connectServer(server: VpnGateServer, timeoutMs: Long = 16_000L): Result<Unit> =
+    suspend fun connectServer(server: VpnGateServer, timeoutMs: Long = 18_000L): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
+                lastEngineError = null
                 val handle = ensureHandle()
                     ?: return@withContext Result.failure(IllegalStateException("OpenVPN engine unavailable on this device"))
 
                 // Clear previous OpenVPN session cleanly before switching country servers
                 if (_session.value.isUp || _session.value.isBusy) {
                     runCatching { handle.api.disconnect("switch_country") }
-                    withTimeoutOrNull(3000) {
+                    withTimeoutOrNull(3500) {
                         handle.api.observeState().first { it.status == VpnState.Status.DISCONNECTED }
                     }
                 }
@@ -121,10 +128,9 @@ class OpenVpnManager private constructor(context: Context) {
                             }
                             VpnState.Status.CONNECTED -> true
                             VpnState.Status.DISCONNECTED -> {
-                                // Ignore stale pre-connect DISCONNECTED state.
-                                // Only accept DISCONNECTED if the service actually entered connecting state,
-                                // or if 4.5 seconds passed without starting.
-                                sawConnecting || (System.currentTimeMillis() - startTime > 4500L)
+                                // Ignore initial stale DISCONNECTED state before handshake starts.
+                                (sawConnecting && System.currentTimeMillis() - startTime > 1200L) ||
+                                    (System.currentTimeMillis() - startTime > 6000L)
                             }
                             VpnState.Status.DISCONNECTING -> false
                         }
@@ -136,43 +142,59 @@ class OpenVpnManager private constructor(context: Context) {
                         status = VpnState.Status.CONNECTED,
                         connectedSinceEpochMs = if (terminal.sinceMs > 0L) terminal.sinceMs else System.currentTimeMillis()
                     )
+                    val flag = countryCodeToFlag(server.countryCode)
+                    val title = if (flag.isNotBlank()) "$flag ${server.countryName}" else server.countryName
+                    TunnelKeepAliveService.start(appContext, title, "↓ 0.0 Mbps  ↑ 0.0 Mbps")
                     Result.success(Unit)
                 } else {
                     runCatching { handle.api.disconnect("handshake_timeout") }
                     _session.value = ActiveOpenVpnSession()
                     TunnelKeepAliveService.stop(appContext)
-                    val reason = if (terminal == null) {
-                        "Server ${server.ip} timed out"
-                    } else {
-                        "Server ${server.ip} refused or closed connection"
+                    val detail = lastEngineError?.takeIf { it.isNotBlank() }
+                    val reason = when {
+                        detail != null -> "Server ${server.ip}: $detail"
+                        terminal == null -> "Server ${server.ip} timed out"
+                        else -> "Server ${server.ip} refused or closed connection"
                     }
                     Result.failure(IllegalStateException(reason))
                 }
             } catch (e: Throwable) {
                 Log.e("OpenVpnManager", "OpenVPN connect failed: ${e.message}", e)
                 _session.value = ActiveOpenVpnSession()
+                TunnelKeepAliveService.stop(appContext)
                 Result.failure(e)
             }
         }
 
     suspend fun disconnect(): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            val handle = apiHandle ?: return@withContext Result.success(Unit)
+            val handle = apiHandle ?: run {
+                _session.value = ActiveOpenVpnSession()
+                TunnelKeepAliveService.stop(appContext)
+                return@withContext Result.success(Unit)
+            }
             runCatching { handle.api.disconnect("user_disconnect") }
             withTimeoutOrNull(3000) {
                 handle.api.observeState().first { it.status == VpnState.Status.DISCONNECTED }
             }
             _session.value = ActiveOpenVpnSession()
-            TunnelKeepAliveService.stop(appContext)
+            if (!RealWireGuardManager.getInstance(appContext).isTunnelUp()) {
+                TunnelKeepAliveService.stop(appContext)
+            }
             Result.success(Unit)
         } catch (e: Throwable) {
             _session.value = ActiveOpenVpnSession()
-            TunnelKeepAliveService.stop(appContext)
+            if (!RealWireGuardManager.getInstance(appContext).isTunnelUp()) {
+                TunnelKeepAliveService.stop(appContext)
+            }
             Result.failure(e)
         }
     }
 
     companion object {
+        @Volatile
+        var lastEngineError: String? = null
+
         @Volatile
         private var instance: OpenVpnManager? = null
 

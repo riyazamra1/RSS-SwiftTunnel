@@ -71,6 +71,14 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  packaging {
+    jniLibs {
+      // Compress native .so libraries (extractNativeLibs=true) to drastically reduce APK size
+      // and improve sideload compatibility across Android 7-17 OEM installers while retaining
+      // all ABIs (arm64-v8a, armeabi-v7a, x86, x86_64).
+      useLegacyPackaging = true
+    }
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files

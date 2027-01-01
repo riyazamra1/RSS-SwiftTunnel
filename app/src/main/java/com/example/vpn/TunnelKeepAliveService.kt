@@ -8,7 +8,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -23,15 +29,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Lightweight foreground keep-alive service with stopWithTask="false" that keeps the
- * process and active VPN tunnels alive when the user closes or swipes the app away from Recents.
- *
- * Displays:
- *  - App icon in status bar and large icon on the card
- *  - Current connected country with flag or Auto Nearest Edge
- *  - Real-time download/upload speed and connected time
- *  - Tap opens MainActivity
- *  - Disconnect action button to stop both WireGuard and OpenVPN tunnels
+ * Foreground keep-alive service that keeps active VPN tunnels running in the background.
+ * Strictly enforces:
+ *  - Notification is shown ONLY when a VPN tunnel is CONNECTED.
+ *  - If the app is closed while NOT connected, the service stops and closes all notifications.
+ *  - Displays small shield+lightning status icon, full-color app large icon, brand color tint,
+ *    connected location/speed/uptime, clickable card to reopen app, and Disconnect action with icon.
  */
 class TunnelKeepAliveService : Service() {
 
@@ -54,6 +57,10 @@ class TunnelKeepAliveService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_UPDATE_STATS -> {
+                if (!isAnyVpnConnected(applicationContext)) {
+                    stopForegroundAndSelf()
+                    return START_NOT_STICKY
+                }
                 val loc = intent.getStringExtra(EXTRA_LOCATION_TITLE) ?: lastLocationTitle
                 val speed = intent.getStringExtra(EXTRA_SPEED_TEXT) ?: lastSpeedText
                 val uptime = intent.getStringExtra(EXTRA_UPTIME_TEXT) ?: lastUptimeText
@@ -66,9 +73,16 @@ class TunnelKeepAliveService : Service() {
                 return START_STICKY
             }
             else -> {
+                if (!isAnyVpnConnected(applicationContext)) {
+                    // Android 8+ requires startForeground before stopSelf if started via startForegroundService.
+                    // Immediately remove the notification and stop self so nothing lingers.
+                    cancelAllVpnNotifications(applicationContext)
+                    stopForegroundAndSelf()
+                    return START_NOT_STICKY
+                }
                 val loc = intent?.getStringExtra(EXTRA_LOCATION_TITLE)
                     ?: intent?.getStringExtra(EXTRA_PROFILE_NAME)
-                    ?: lastLocationTitle.ifBlank { "SwiftTunnel Active" }
+                    ?: lastLocationTitle.ifBlank { "VPN" }
                 val speed = intent?.getStringExtra(EXTRA_SPEED_TEXT) ?: lastSpeedText
                 val uptime = intent?.getStringExtra(EXTRA_UPTIME_TEXT) ?: lastUptimeText
                 lastLocationTitle = loc
@@ -93,23 +107,31 @@ class TunnelKeepAliveService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Explicitly keep VPN active when swiped from Recents
+        if (!isAnyVpnConnected(applicationContext)) {
+            cancelAllVpnNotifications(applicationContext)
+            stopForegroundAndSelf()
+        }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        if (!isAnyVpnConnected(applicationContext)) {
+            cancelAllVpnNotifications(applicationContext)
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
     private fun stopForegroundAndSelf() {
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        cancelAllVpnNotifications(applicationContext)
         stopSelf()
     }
 
     companion object {
         const val CHANNEL_ID = "rss_swifttunnel_active"
         const val NOTIFICATION_ID = 4201
+        const val OPENVPN_LIB_NOTIFICATION_ID = 1
         const val ACTION_START = "com.riyaz.rssswifttunnel.ACTION_START_KEEPALIVE"
         const val ACTION_STOP = "com.riyaz.rssswifttunnel.ACTION_STOP_KEEPALIVE"
         const val ACTION_DISCONNECT = "com.riyaz.rssswifttunnel.ACTION_DISCONNECT_VPN"
@@ -120,12 +142,24 @@ class TunnelKeepAliveService : Service() {
         const val EXTRA_SPEED_TEXT = "extra_speed_text"
         const val EXTRA_UPTIME_TEXT = "extra_uptime_text"
 
+        private const val BRAND_NOTIFICATION_COLOR = 0xFF0077FF.toInt()
+
         @Volatile
         var lastLocationTitle: String = "Connected"
         @Volatile
         var lastSpeedText: String = "↓ 0.0 Mbps  ↑ 0.0 Mbps"
         @Volatile
         var lastUptimeText: String = "00:00"
+
+        @Volatile
+        private var cachedLargeIcon: Bitmap? = null
+
+        fun isAnyVpnConnected(context: Context): Boolean {
+            return runCatching {
+                RealWireGuardManager.getInstance(context).isTunnelUp() ||
+                    OpenVpnManager.getInstance(context).isTunnelUp()
+            }.getOrDefault(false)
+        }
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -137,12 +171,65 @@ class TunnelKeepAliveService : Service() {
                         "SwiftTunnel VPN Status",
                         NotificationManager.IMPORTANCE_LOW
                     ).apply {
-                        description = "Displays live VPN tunnel status, connected country, and speed"
+                        description = "Displays live VPN connection status, location, and speed"
                         setShowBadge(false)
+                        enableVibration(false)
+                        setSound(null, null)
                     }
                     nm.createNotificationChannel(channel)
                 }
             }
+        }
+
+        private fun getLargeIconBitmap(context: Context): Bitmap? {
+            cachedLargeIcon?.let { if (!it.isRecycled) return it }
+            val raw = runCatching {
+                BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher_round)
+                    ?: BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+            }.getOrNull() ?: return null
+
+            // Render crisp circular large icon with white background so it looks sharp on every OEM shade
+            val size = raw.width.coerceAtMost(raw.height).coerceAtLeast(1)
+            val output = runCatching {
+                val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+                val r = size / 2f
+                canvas.drawARGB(0, 0, 0, 0)
+                paint.color = 0xFFFFFFFF.toInt()
+                canvas.drawCircle(r, r, r, paint)
+                paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+                val srcRect = Rect(0, 0, raw.width, raw.height)
+                val dstRect = Rect(0, 0, size, size)
+                canvas.drawBitmap(raw, srcRect, dstRect, paint)
+                bmp
+            }.getOrNull() ?: raw
+            cachedLargeIcon = output
+            return output
+        }
+
+        fun buildOpenAppPendingIntent(context: Context): PendingIntent {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            return PendingIntent.getActivity(
+                context,
+                0,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        fun buildDisconnectPendingIntent(context: Context): PendingIntent {
+            val disconnectIntent = Intent(context, TunnelKeepAliveService::class.java).apply {
+                action = ACTION_DISCONNECT
+            }
+            return PendingIntent.getService(
+                context,
+                1,
+                disconnectIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
         }
 
         fun buildNotification(
@@ -153,31 +240,11 @@ class TunnelKeepAliveService : Service() {
         ): Notification {
             ensureChannel(context)
 
-            val openIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            val openPending = PendingIntent.getActivity(
-                context,
-                0,
-                openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val openPending = buildOpenAppPendingIntent(context)
+            val disconnectPending = buildDisconnectPendingIntent(context)
+            val appBitmap = getLargeIconBitmap(context)
 
-            val disconnectIntent = Intent(context, TunnelKeepAliveService::class.java).apply {
-                action = ACTION_DISCONNECT
-            }
-            val disconnectPending = PendingIntent.getService(
-                context,
-                1,
-                disconnectIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-
-            val appBitmap = runCatching {
-                BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
-            }.getOrNull()
-
-            val title = if (locationTitle.endsWith("Connected", ignoreCase = true)) {
+            val title = if (locationTitle.contains("Connected", ignoreCase = true)) {
                 locationTitle
             } else {
                 "$locationTitle • Connected"
@@ -190,18 +257,21 @@ class TunnelKeepAliveService : Service() {
             }
 
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_vpn_notification)
+                .setColor(BRAND_NOTIFICATION_COLOR)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setSubText("SwiftTunnel")
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
+                .setAutoCancel(false)
                 .setShowWhen(false)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setContentIntent(openPending)
                 .addAction(
-                    android.R.drawable.ic_menu_close_clear_cancel,
+                    R.drawable.ic_vpn_disconnect,
                     "Disconnect",
                     disconnectPending
                 )
@@ -214,7 +284,14 @@ class TunnelKeepAliveService : Service() {
         }
 
         fun start(context: Context, locationTitle: String, endpointOrSpeed: String) {
+            if (!isAnyVpnConnected(context)) {
+                cancelAllVpnNotifications(context)
+                return
+            }
             lastLocationTitle = locationTitle
+            if (endpointOrSpeed.isNotBlank()) {
+                lastSpeedText = endpointOrSpeed
+            }
             val intent = Intent(context, TunnelKeepAliveService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_LOCATION_TITLE, locationTitle)
@@ -230,6 +307,10 @@ class TunnelKeepAliveService : Service() {
             speedText: String,
             uptimeText: String
         ) {
+            if (!isAnyVpnConnected(context)) {
+                stop(context)
+                return
+            }
             lastLocationTitle = locationTitle
             lastSpeedText = speedText
             lastUptimeText = uptimeText
@@ -238,13 +319,18 @@ class TunnelKeepAliveService : Service() {
             nm?.notify(NOTIFICATION_ID, buildNotification(context, locationTitle, speedText, uptimeText))
         }
 
+        fun cancelAllVpnNotifications(context: Context) {
+            val nm = context.getSystemService(NotificationManager::class.java)
+            nm?.cancel(NOTIFICATION_ID)
+            nm?.cancel(OPENVPN_LIB_NOTIFICATION_ID)
+        }
+
         fun stop(context: Context) {
             val intent = Intent(context, TunnelKeepAliveService::class.java).apply {
                 action = ACTION_STOP
             }
             runCatching { context.stopService(intent) }
-            val nm = context.getSystemService(NotificationManager::class.java)
-            nm?.cancel(NOTIFICATION_ID)
+            cancelAllVpnNotifications(context)
         }
     }
 }

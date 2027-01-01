@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/vpn_app_icon_1798568178411"
+        android:width="86dp"
+        android:height="86dp"
+        android:drawable="@drawable/swifttunnel_icon_white_1798808558445"
         android:gravity="center" />
 </layer-list>

@@ -200,9 +200,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private var speedTestJob: Job? = null
     private var auditJob: Job? = null
     private var connectJob: Job? = null
+    private var ipRefreshJob: Job? = null
 
     @Volatile
     private var isTransitioningTunnel: Boolean = false
+    @Volatile
+    private var preConnectIp: String = ""
 
     init {
         viewModelScope.launch {
@@ -298,6 +301,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     startTimerLoop()
                 }
+                else -> {
+                    // Clean up any stale VPN notification left from a previous non-connected session
+                    com.example.vpn.TunnelKeepAliveService.stop(getApplication())
+                }
             }
 
             observeActiveTunnelSession()
@@ -384,7 +391,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshNetworkAndIp() {
+    fun refreshNetworkAndIp(forceFresh: Boolean = false) {
         val context = getApplication<Application>()
         val snapshot = RealNetworkEngine.getNetworkSnapshot(context)
         val vpnUp = wireGuard.isTunnelUp() || openVpn.isTunnelUp()
@@ -397,7 +404,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         viewModelScope.launch {
-            val res = RealNetworkEngine.fetchPublicIpGeo()
+            val res = RealNetworkEngine.fetchPublicIpGeo(context, forceFresh = forceFresh || vpnUp)
             _uiState.update { st ->
                 res.fold(
                     onSuccess = { geo ->
@@ -421,6 +428,40 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 )
+            }
+        }
+    }
+
+    private fun schedulePostConnectIpRefresh(previousIp: String) {
+        ipRefreshJob?.cancel()
+        ipRefreshJob = viewModelScope.launch {
+            val context = getApplication<Application>()
+            val retryDelays = listOf(1200L, 2500L, 3500L, 5000L)
+            for (waitMs in retryDelays) {
+                delay(waitMs)
+                if (!wireGuard.isTunnelUp() && !openVpn.isTunnelUp()) break
+                val snapshot = RealNetworkEngine.getNetworkSnapshot(context)
+                val res = RealNetworkEngine.fetchPublicIpGeo(context, forceFresh = true)
+                val geo = res.getOrNull()
+                if (geo != null) {
+                    _uiState.update { st ->
+                        st.copy(
+                            networkTransportLabel = snapshot.transportLabel,
+                            systemDnsServers = snapshot.dnsServers,
+                            isVpnTransportActive = snapshot.isVpnTransportActive || true,
+                            publicIpAddress = geo.ip,
+                            publicCountry = geo.country,
+                            publicCountryCode = geo.countryCode,
+                            publicCity = geo.city,
+                            publicIsp = geo.isp,
+                            isFetchingIp = false
+                        )
+                    }
+                    // Stop retrying once we confirm exit IP changed away from the pre-VPN ISP IP
+                    if (previousIp.isBlank() || geo.ip != previousIp) {
+                        break
+                    }
+                }
             }
         }
     }
@@ -690,6 +731,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun connectOpenVpnCountry(countryCode: String) {
+        // Remember pre-VPN ISP IP so post-connect refresh retries until the new exit IP appears
+        val currentIp = _uiState.value.publicIpAddress
+        if (currentIp.isNotBlank() && currentIp != "Unavailable" && currentIp != "Offline" && !wireGuard.isTunnelUp() && !openVpn.isTunnelUp()) {
+            preConnectIp = currentIp
+        }
         // Ensure WireGuard is lowered so Android routes cleanly through OpenVPN
         runCatching { wireGuard.disconnect() }
 
@@ -723,13 +769,21 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Always try fastest relays first (servers are already sorted by max speedMbps then lowest pingMs)
-        val candidates = resolvedGroup.servers.take(3)
+        // Probe TCP reachability in parallel so dead/refused relays are skipped immediately
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.CONNECTING,
+                connectionError = null,
+                connectionPhase = "Finding fastest reachable ${resolvedGroup.countryName} relay...",
+                handshakeProgress = 0.2f
+            )
+        }
+        val candidates = VpnGateRepository.pickFastestReachableServers(resolvedGroup.servers, maxCandidates = 5)
         var lastError = "Connection failed"
         var connectedServer: com.example.model.VpnGateServer? = null
 
         for ((idx, server) in candidates.withIndex()) {
-            val stepProgress = 0.25f + (idx * 0.22f)
+            val stepProgress = 0.25f + (idx * 0.14f)
             _uiState.update {
                 it.copy(
                     connectionState = ConnectionState.CONNECTING,
@@ -737,13 +791,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     connectionPhase = if (idx == 0) {
                         "Connecting ${resolvedGroup.countryName} (${server.speedMbps} Mbps)..."
                     } else {
-                        "Trying next fastest ${resolvedGroup.countryName} relay #${idx + 1} (${server.speedMbps} Mbps)..."
+                        "Trying next reachable ${resolvedGroup.countryName} relay #${idx + 1} (${server.speedMbps} Mbps)..."
                     },
-                    handshakeProgress = stepProgress.coerceAtMost(0.85f)
+                    handshakeProgress = stepProgress.coerceAtMost(0.88f)
                 )
             }
 
-            val res = openVpn.connectServer(server, timeoutMs = 16_000L)
+            val res = openVpn.connectServer(server, timeoutMs = 18_000L)
             if (res.isSuccess) {
                 connectedServer = server
                 break
@@ -771,9 +825,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             startTimerLoop()
-            delay(1500)
-            refreshNetworkAndIp()
+            schedulePostConnectIpRefresh(preConnectIp)
         } else {
+            com.example.vpn.TunnelKeepAliveService.stop(getApplication())
             _uiState.update {
                 it.copy(
                     connectionState = ConnectionState.DISCONNECTED,
@@ -786,6 +840,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun connectWireGuardProfile() {
+        val currentIp = _uiState.value.publicIpAddress
+        if (currentIp.isNotBlank() && currentIp != "Unavailable" && currentIp != "Offline" && !wireGuard.isTunnelUp() && !openVpn.isTunnelUp()) {
+            preConnectIp = currentIp
+        }
         runCatching { openVpn.disconnect() }
 
         val state = _uiState.value
@@ -863,10 +921,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 startTimerLoop()
-                delay(1200)
-                refreshNetworkAndIp()
+                schedulePostConnectIpRefresh(preConnectIp)
             },
             onFailure = { err ->
+                com.example.vpn.TunnelKeepAliveService.stop(getApplication())
                 val reason = err.message ?: "WireGuard failed to start"
                 _uiState.update {
                     it.copy(
@@ -896,8 +954,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             isTransitioningTunnel = true
             try {
+                ipRefreshJob?.cancel()
                 runCatching { wireGuard.disconnect() }
                 runCatching { openVpn.disconnect() }
+                com.example.vpn.TunnelKeepAliveService.stop(getApplication())
                 timerJob?.cancel()
                 recordSessionIfNeeded()
                 _uiState.update {
@@ -919,8 +979,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         statusBannerMessage = "Tunnel disconnected"
                     )
                 }
-                delay(700)
-                refreshNetworkAndIp()
+                delay(800)
+                refreshNetworkAndIp(forceFresh = true)
             } finally {
                 isTransitioningTunnel = false
             }
@@ -1010,6 +1070,22 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         uploadHistory = st.uploadHistory.drop(1) + roundedUl,
                         telemetrySourceLabel = sourceLabel,
                         dataTransferredMb = sessionMbOverride ?: st.dataTransferredMb
+                    )
+                }
+
+                // Update persistent notification strictly ONLY while a VPN tunnel is actively connected
+                if (wgStats != null || ovpnUp) {
+                    val cur = _uiState.value
+                    val code = cur.selectedCountryCode
+                    val flag = if (code.isNotBlank()) com.example.model.countryCodeToFlag(code) else "⚡"
+                    val locTitle = if (flag.isNotBlank()) "$flag ${cur.activeLocationDisplayName}" else cur.activeLocationDisplayName
+                    val speedText = String.format(Locale.US, "↓ %.1f Mbps  ↑ %.1f Mbps", roundedDl, roundedUl)
+                    val uptimeText = formatSecondsCompact(cur.connectedTimeSeconds)
+                    com.example.vpn.TunnelKeepAliveService.updateNotification(
+                        context = getApplication(),
+                        locationTitle = locTitle,
+                        speedText = speedText,
+                        uptimeText = uptimeText
                     )
                 }
             }
@@ -1519,7 +1595,14 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
                 when (status) {
                     android.app.DownloadManager.STATUS_SUCCESSFUL -> {
-                        val validApk = isValidApkDownload(context, downloadManager, downloadId, filePath)
+                        val validApk = isValidApkDownload(
+                            context = context,
+                            downloadManager = downloadManager,
+                            downloadId = downloadId,
+                            filePath = filePath,
+                            downloadedBytes = downloaded,
+                            totalBytes = total
+                        )
                         if (validApk) {
                             val finalBytes = total.takeIf { it > 0L } ?: downloaded
                             _uiState.update { st ->
@@ -1601,26 +1684,58 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         context: Context,
         downloadManager: android.app.DownloadManager,
         downloadId: Long,
-        filePath: String
+        filePath: String,
+        downloadedBytes: Long,
+        totalBytes: Long
     ): Boolean {
         return runCatching {
-            val dmUri = downloadManager.getUriForDownloadedFile(downloadId)
-            val stream = if (dmUri != null) {
-                context.contentResolver.openInputStream(dmUri)
-            } else {
-                val f = java.io.File(filePath)
-                if (f.exists() && f.length() >= 100_000L) f.inputStream() else null
+            if (totalBytes > 0L && downloadedBytes < totalBytes) {
+                return@runCatching false
             }
-            if (stream == null) return@runCatching false
-            stream.use { input ->
-                val header = ByteArray(4)
-                val read = input.read(header)
-                // Every valid APK is a ZIP archive starting with PK\x03\x04
-                read == 4 &&
-                    header[0] == 0x50.toByte() &&
-                    header[1] == 0x4B.toByte() &&
-                    header[2] == 0x03.toByte() &&
-                    header[3] == 0x04.toByte()
+
+            // First check the full ZIP central directory & Android package info when readable
+            val file = java.io.File(filePath)
+            if (file.exists() && file.canRead() && file.length() >= 100_000L) {
+                val zipOk = runCatching {
+                    java.util.zip.ZipFile(file).use { zip ->
+                        zip.getEntry("AndroidManifest.xml") != null &&
+                            zip.getEntry("resources.arsc") != null &&
+                            zip.getEntry("classes.dex") != null
+                    }
+                }.getOrDefault(false)
+                if (!zipOk) return@runCatching false
+
+                val archiveInfo = runCatching {
+                    context.packageManager.getPackageArchiveInfo(filePath, 0)
+                }.getOrNull()
+                if (archiveInfo != null && archiveInfo.packageName != context.packageName) {
+                    return@runCatching false
+                }
+                return@runCatching true
+            }
+
+            // Fallback when scoped storage restricts direct File path access: verify ZIP magic header & size
+            val dmUri = downloadManager.getUriForDownloadedFile(downloadId)
+            val pfd = if (dmUri != null) {
+                runCatching { context.contentResolver.openAssetFileDescriptor(dmUri, "r") }.getOrNull()
+            } else null
+            if (pfd != null) {
+                pfd.use { afd ->
+                    val len = afd.length
+                    if (len in 0L until 100_000L) return@runCatching false
+                    if (totalBytes > 0L && len > 0L && len < totalBytes) return@runCatching false
+                    afd.createInputStream().use { input ->
+                        val header = ByteArray(4)
+                        val read = input.read(header)
+                        read == 4 &&
+                            header[0] == 0x50.toByte() &&
+                            header[1] == 0x4B.toByte() &&
+                            header[2] == 0x03.toByte() &&
+                            header[3] == 0x04.toByte()
+                    }
+                }
+            } else {
+                false
             }
         }.getOrDefault(false)
     }
