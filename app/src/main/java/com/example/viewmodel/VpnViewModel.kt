@@ -804,29 +804,31 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         // Ensure WireGuard is lowered so Android routes cleanly through OpenVPN
         runCatching { wireGuard.disconnect() }
 
-        var group = _uiState.value.countryGroups.firstOrNull { it.countryCode == countryCode }
-        if (group == null) {
-            _uiState.update {
-                it.copy(
-                    connectionState = ConnectionState.CONNECTING,
-                    connectionError = null,
-                    connectionPhase = "Fetching fastest servers for $countryCode...",
-                    handshakeProgress = 0.2f
-                )
-            }
-            val fetched = VpnGateRepository.fetchCountryGroups(getApplication())
-            fetched.onSuccess { list ->
-                _uiState.update { it.copy(countryGroups = list) }
-                group = list.firstOrNull { it.countryCode == countryCode }
-            }
+        // Always fetch a fresh live directory before connecting. Never try cached VPNGate
+        // relays here: cached entries can be expired and cause every country to fail.
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.CONNECTING,
+                connectionError = null,
+                connectionPhase = "Refreshing live $countryCode relays...",
+                handshakeProgress = 0.18f
+            )
         }
-
-        val resolvedGroup = group
+        val freshDirectory = VpnGateRepository.fetchCountryGroups(
+            context = getApplication(),
+            allowCachedFallback = false
+        )
+        val resolvedGroup = freshDirectory.getOrNull()
+            ?.also { freshGroups ->
+                _uiState.update { it.copy(countryGroups = freshGroups) }
+            }
+            ?.firstOrNull { it.countryCode == countryCode }
         if (resolvedGroup == null || resolvedGroup.servers.isEmpty()) {
             _uiState.update {
                 it.copy(
                     connectionState = ConnectionState.DISCONNECTED,
-                    connectionError = "No active relays found for $countryCode right now. Refresh or pick another country.",
+                    connectionError = freshDirectory.exceptionOrNull()?.message?.let { "Could not refresh live VPN relays: $it" }
+                        ?: "No live relays are currently advertised for $countryCode. Refresh the country list or try again later.",
                     connectionPhase = "Country unavailable",
                     handshakeProgress = 0f
                 )
@@ -843,7 +845,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 handshakeProgress = 0.2f
             )
         }
-        val candidates = VpnGateRepository.pickFastestReachableServers(resolvedGroup.servers, maxCandidates = 5)
+        val candidates = VpnGateRepository.pickFastestReachableServers(resolvedGroup.servers, maxCandidates = 8)
         var lastError = "Connection failed"
         var connectedServer: com.example.model.VpnGateServer? = null
 
