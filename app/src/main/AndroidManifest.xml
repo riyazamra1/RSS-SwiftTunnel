@@ -52,7 +52,12 @@
             android:exported="true"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:stopWithTask="false"
-            tools:node="merge" />
+            android:foregroundServiceType="specialUse"
+            tools:node="merge">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintains the user-started OpenVPN tunnel and its required foreground notification" />
+        </service>
 
         <!-- Persistent foreground keep-alive notification with Disconnect action -->
         <service
