@@ -92,7 +92,7 @@ private class SwiftOpenVpnNotificationFactory : VpnNotificationFactory {
             private fun promote(notification: Notification) {
                 runCatching {
                     val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                     } else {
                         0
                     }
