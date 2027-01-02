@@ -112,7 +112,10 @@ class VpnFixesTest {
         val groups = VpnGateRepository.loadCachedGroupsFromDisk(context)
         assertTrue("Expected instant country list (>= 8 live countries), got ${groups.size}", groups.size >= 8)
         assertTrue("Expected Japan in instant country list", groups.any { it.countryCode == "JP" })
-        assertTrue("Expected United States in instant country list", groups.any { it.countryCode == "US" })
+        assertTrue(
+            "Expected verified Western/EU relay country in instant country list",
+            groups.any { it.countryCode == "RO" || it.countryCode == "FR" || it.countryCode == "CA" }
+        )
         assertFalse("Dead IR seed must not remain in bundled list", groups.any { it.countryCode == "IR" })
     }
 
@@ -176,5 +179,105 @@ class VpnFixesTest {
         assertFalse("Old version APK must be pruned", oldApk.exists())
         assertTrue("Current update APK must stay cached", apkFile.exists())
         apkFile.delete()
+    }
+
+    @Test
+    fun `whats new notes strip repository links, usernames, and changelog URLs`() {
+        val rawBody = """
+            ## What's Changed
+            * Fix OpenVPN connection stability by @zamrariyaz7 in https://github.com/zamrariyaz7/rss-swifttunnel/pull/14
+            * Add speedometer scale numbers and needle animation (#15)
+            **Full Changelog**: https://github.com/zamrariyaz7/rss-swifttunnel/compare/v1.0.13...v1.0.14
+        """.trimIndent()
+
+        val lines = com.example.update.GitHubUpdateManager.formatWhatsNewLines(rawBody)
+        assertEquals(2, lines.size)
+        assertEquals("Fix OpenVPN connection stability", lines[0])
+        assertEquals("Add speedometer scale numbers and needle animation", lines[1])
+        assertFalse(lines.any { it.contains("github", ignoreCase = true) || it.contains("http") || it.contains("@") })
+
+        assertEquals(
+            "RSS SwiftTunnel v1.0.15",
+            com.example.update.GitHubUpdateManager.sanitizeReleaseTitle("zamrariyaz7/rss-swifttunnel", "v1.0.15")
+        )
+    }
+
+    @Test
+    fun `parseRemoteProtocolAndEndpoint ignores commented proto hints`() {
+        val ovpnWithComment = """
+            client
+            dev tun
+            # Specify either 'proto tcp' or 'proto udp'
+            proto udp
+            remote 198.51.100.10 1194
+        """.trimIndent()
+        val (isTcpUdp, endpointUdp) = VpnGateRepository.parseRemoteProtocolAndEndpoint(ovpnWithComment)
+        assertFalse("Comment containing 'proto tcp' must be ignored", isTcpUdp)
+        assertEquals("198.51.100.10" to 1194, endpointUdp)
+
+        val ovpnTcp = """
+            client
+            ; proto udp
+            proto tcp
+            remote 203.0.113.5 443
+        """.trimIndent()
+        val (isTcp, endpointTcp) = VpnGateRepository.parseRemoteProtocolAndEndpoint(ovpnTcp)
+        assertTrue("Active proto tcp directive must be detected", isTcp)
+        assertEquals("203.0.113.5" to 443, endpointTcp)
+    }
+
+    @Test
+    fun `openVpn HardResetV2 packet and control opcodes are well-formed`() {
+        val pkt = VpnGateRepository.buildOpenVpnHardResetV2Packet()
+        assertEquals(14, pkt.size)
+        val opcode = (pkt[0].toInt() and 0xFF) shr 3
+        assertEquals(7, opcode)
+        assertTrue(VpnGateRepository.isValidOpenVpnControlOpcode(5))
+        assertTrue(VpnGateRepository.isValidOpenVpnControlOpcode(7))
+        assertTrue(VpnGateRepository.isValidOpenVpnControlOpcode(8))
+        assertTrue(VpnGateRepository.isValidOpenVpnControlOpcode(9))
+        assertFalse(VpnGateRepository.isValidOpenVpnControlOpcode(0))
+        assertFalse(VpnGateRepository.isValidOpenVpnControlOpcode(6))
+    }
+
+    @Test
+    fun `isPublicRoutableDns rejects private or CGNAT DNS and accepts public resolvers`() {
+        assertFalse(com.example.vpn.SwiftOpenVpnService.isPublicRoutableDns("192.168.1.1"))
+        assertFalse(com.example.vpn.SwiftOpenVpnService.isPublicRoutableDns("10.0.0.1"))
+        assertFalse(com.example.vpn.SwiftOpenVpnService.isPublicRoutableDns("172.16.0.1"))
+        assertFalse(com.example.vpn.SwiftOpenVpnService.isPublicRoutableDns("127.0.0.1"))
+        assertFalse(com.example.vpn.SwiftOpenVpnService.isPublicRoutableDns("100.64.0.1"))
+        assertTrue(com.example.vpn.SwiftOpenVpnService.isPublicRoutableDns("1.1.1.1"))
+        assertTrue(com.example.vpn.SwiftOpenVpnService.isPublicRoutableDns("8.8.8.8"))
+        assertTrue(com.example.vpn.SwiftOpenVpnService.isPublicRoutableDns("9.9.9.9"))
+    }
+
+    @Test
+    fun `warp endpoint candidates provide unique multi-port anycast fallbacks`() {
+        val candidates = com.example.vpn.WarpAutoProvisioner.buildWarpEndpointCandidates(
+            primaryEndpoint = "engage.cloudflareclient.com:2408",
+            v4Host = "162.159.192.9:0",
+            ports = listOf(2408, 500, 1701, 4500)
+        )
+        assertEquals("engage.cloudflareclient.com:2408", candidates.first())
+        assertEquals(candidates.size, candidates.distinct().size)
+        val top5Ports = candidates.take(5).map { com.example.vpn.WarpAutoProvisioner.splitHostPort(it).second }.distinct()
+        assertTrue("Top 5 candidates should diversify across >= 4 distinct UDP ports", top5Ports.size >= 4)
+
+        val autoProfile = com.example.model.WireGuardProfile(
+            id = "auto",
+            name = "Auto Fastest (Smart Edge)",
+            endpoint = "engage.cloudflareclient.com:2408",
+            publicKey = "pub",
+            privateKey = "priv",
+            address = "172.16.0.2/32",
+            dns = "1.1.1.1",
+            mtu = 1280,
+            allowedIps = "0.0.0.0/0",
+            rawConfig = ""
+        )
+        val customProfile = autoProfile.copy(name = "My Home WireGuard", endpoint = "vpn.example.org:51820")
+        assertTrue(com.example.vpn.RealWireGuardManager.isAutoWarpProfile(autoProfile))
+        assertFalse(com.example.vpn.RealWireGuardManager.isAutoWarpProfile(customProfile))
     }
 }

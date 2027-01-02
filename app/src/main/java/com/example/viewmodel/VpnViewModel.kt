@@ -356,11 +356,15 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             wireGuard.activeSession.collect { session ->
                 if (isTransitioningTunnel) return@collect
-                if (_uiState.value.selectedCountryCode.isNotBlank()) return@collect
                 val curState = _uiState.value.connectionState
-                if (!session.isUp && curState == ConnectionState.CONNECTED && !openVpn.isTunnelUp()) {
+                val isWgTracked = _uiState.value.selectedCountryCode.isBlank() &&
+                    !_uiState.value.telemetrySourceLabel.startsWith("OPENVPN") &&
+                    !openVpn.isTunnelUp() &&
+                    !openVpn.session.value.isBusy
+                if (!session.isUp && curState == ConnectionState.CONNECTED && isWgTracked) {
                     timerJob?.cancel()
                     recordSessionIfNeeded()
+                    RealNetworkEngine.evictPooledConnections()
                     _uiState.update {
                         it.copy(
                             connectionState = ConnectionState.DISCONNECTED,
@@ -370,11 +374,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                             telemetrySourceLabel = "DEVICE NETWORK",
                             downloadHistory = List(20) { 0.0 },
                             uploadHistory = List(20) { 0.0 },
+                            isVpnTransportActive = false,
                             statusBannerMessage = "Tunnel disconnected"
                         )
                     }
-                    refreshNetworkAndIp()
-                } else if (session.isUp && curState == ConnectionState.DISCONNECTED) {
+                    refreshNetworkAndIp(forceFresh = true)
+                } else if (session.isUp && curState == ConnectionState.DISCONNECTED && _uiState.value.selectedCountryCode.isBlank()) {
                     val elapsed = if (session.connectedSinceEpochMs > 0L) {
                         ((System.currentTimeMillis() - session.connectedSinceEpochMs) / 1000L).coerceAtLeast(0L)
                     } else 0L
@@ -397,11 +402,14 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             openVpn.session.collect { session ->
                 if (isTransitioningTunnel) return@collect
-                if (_uiState.value.selectedCountryCode.isBlank()) return@collect
+                val isOvpnTracked = _uiState.value.selectedCountryCode.isNotBlank() ||
+                    _uiState.value.telemetrySourceLabel.startsWith("OPENVPN")
+                if (!isOvpnTracked) return@collect
                 val curState = _uiState.value.connectionState
                 if (!session.isUp && !session.isBusy && curState == ConnectionState.CONNECTED && !wireGuard.isTunnelUp()) {
                     timerJob?.cancel()
                     recordSessionIfNeeded()
+                    RealNetworkEngine.evictPooledConnections()
                     _uiState.update {
                         it.copy(
                             connectionState = ConnectionState.DISCONNECTED,
@@ -411,10 +419,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                             telemetrySourceLabel = "DEVICE NETWORK",
                             downloadHistory = List(20) { 0.0 },
                             uploadHistory = List(20) { 0.0 },
+                            isVpnTransportActive = false,
                             statusBannerMessage = "VPN disconnected"
                         )
                     }
-                    refreshNetworkAndIp()
+                    refreshNetworkAndIp(forceFresh = true)
                 }
             }
         }
@@ -890,7 +899,15 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            val res = openVpn.connectServer(server, timeoutMs = 18_000L)
+            val latestState = _uiState.value
+            val ovpnDns = if (latestState.useProfileDefaults) null else latestState.activeDnsPrimary
+            val ovpnMtu = if (latestState.useProfileDefaults) null else latestState.mtuSize
+            val res = openVpn.connectServer(
+                server = server,
+                timeoutMs = 18_000L,
+                overrideDns = ovpnDns,
+                overrideMtu = ovpnMtu
+            )
             if (res.isSuccess) {
                 connectedServer = server
                 break
@@ -900,6 +917,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (connectedServer != null) {
+            RealNetworkEngine.evictPooledConnections()
             _uiState.update {
                 it.copy(
                     connectionState = ConnectionState.CONNECTED,
@@ -965,23 +983,19 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     "Starting WireGuard (${existingProfile.name.replace("Cloudflare WARP (Auto)", "Auto Fastest")})..."
                 },
-                handshakeProgress = if (existingProfile == null) 0.25f else 0.5f
+                handshakeProgress = if (existingProfile == null) 0.25f else 0.45f
             )
         }
 
         val profile = existingProfile ?: run {
             val provisioned = WarpAutoProvisioner.registerFreeTunnel()
             val created = provisioned.getOrElse { err ->
-                val reason = err.message ?: "Unable to auto-create WARP tunnel"
-                _uiState.update {
-                    it.copy(
-                        connectionState = ConnectionState.DISCONNECTED,
-                        connectionError = reason,
-                        connectionPhase = "Tap Connect to retry",
-                        handshakeProgress = 0f,
-                        statusBannerMessage = reason
-                    )
-                }
+                // If Cloudflare registration API is blocked on mobile carrier, automatically connect via verified TCP-443 OpenVPN relay
+                val regError = err.message ?: "Auto-edge registration unavailable"
+                tryAutoOpenVpnFallback(
+                    initialPhase = "Auto edge unavailable — connecting encrypted TCP relay...",
+                    primaryFailureReason = regError
+                )
                 return
             }
             val updatedProfiles = listOf(created) + _uiState.value.profiles
@@ -992,7 +1006,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     profiles = updatedProfiles,
                     selectedProfileId = created.id,
                     connectionPhase = "Starting WireGuard (${created.name})...",
-                    handshakeProgress = 0.65f
+                    handshakeProgress = 0.6f
                 )
             }
             created
@@ -1007,15 +1021,26 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             profile = profile,
             excludedApps = excluded,
             overrideDns = overrideDns,
-            overrideMtu = overrideMtu
+            overrideMtu = overrideMtu,
+            onAttemptStatus = { msg ->
+                _uiState.update { it.copy(connectionPhase = msg) }
+            }
         )
 
         result.fold(
-            onSuccess = {
+            onSuccess = { workingEndpoint ->
+                RealNetworkEngine.evictPooledConnections()
+                if (workingEndpoint.isNotBlank() && workingEndpoint != profile.endpoint) {
+                    val updatedList = _uiState.value.profiles.map { p ->
+                        if (p.id == profile.id) p.copy(endpoint = workingEndpoint) else p
+                    }
+                    _uiState.update { it.copy(profiles = updatedList) }
+                    repo.saveProfiles(updatedList)
+                }
                 _uiState.update {
                     it.copy(
                         connectionState = ConnectionState.CONNECTED,
-                        connectionPhase = "Protected Edge • Private IP active",
+                        connectionPhase = "Protected Edge • $workingEndpoint",
                         connectionError = null,
                         handshakeProgress = 1f,
                         connectedTimeSeconds = 0,
@@ -1028,26 +1053,144 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         localCountryName = preConnectCountry.ifBlank { it.localCountryName },
                         isFetchingIp = true,
                         isVpnTransportActive = true,
-                        statusBannerMessage = "IP hidden via Protected Edge. Pick a country below to change country."
+                        statusBannerMessage = "IP hidden via Protected Edge ($workingEndpoint)"
                     )
                 }
                 startTimerLoop()
                 schedulePostConnectIpRefresh(preConnectIp)
             },
             onFailure = { err ->
-                com.example.vpn.TunnelKeepAliveService.stop(getApplication())
                 val reason = err.message ?: "WireGuard failed to start"
-                _uiState.update {
-                    it.copy(
-                        connectionState = ConnectionState.DISCONNECTED,
-                        connectionError = reason,
-                        connectionPhase = "Connection failed",
-                        handshakeProgress = 0f,
-                        statusBannerMessage = "VPN error: $reason"
+                if (RealWireGuardManager.isAutoWarpProfile(profile)) {
+                    tryAutoOpenVpnFallback(
+                        initialPhase = "Network blocks WireGuard UDP — switching to encrypted TCP relay...",
+                        primaryFailureReason = reason
                     )
+                } else {
+                    com.example.vpn.TunnelKeepAliveService.stop(getApplication())
+                    _uiState.update {
+                        it.copy(
+                            connectionState = ConnectionState.DISCONNECTED,
+                            connectionError = reason,
+                            connectionPhase = "Connection failed",
+                            handshakeProgress = 0f,
+                            statusBannerMessage = "VPN error: $reason"
+                        )
+                    }
                 }
             }
         )
+    }
+
+    private suspend fun tryAutoOpenVpnFallback(
+        initialPhase: String,
+        primaryFailureReason: String
+    ) {
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.CONNECTING,
+                connectionError = null,
+                connectionPhase = initialPhase,
+                handshakeProgress = 0.68f
+            )
+        }
+        val app = getApplication<Application>()
+        var groups = _uiState.value.countryGroups
+        if (groups.isEmpty()) {
+            groups = VpnGateRepository.loadCachedGroupsFromDisk(app)
+        }
+        var candidates = if (groups.isNotEmpty()) {
+            VpnGateRepository.pickBestGlobalOpenVpnCandidates(groups, maxCandidates = 6)
+        } else {
+            emptyList()
+        }
+        if (candidates.isEmpty()) {
+            val fetched = VpnGateRepository.fetchCountryGroups(app).getOrNull().orEmpty()
+            if (fetched.isNotEmpty()) {
+                _uiState.update { it.copy(countryGroups = fetched) }
+                candidates = VpnGateRepository.pickBestGlobalOpenVpnCandidates(fetched, maxCandidates = 6)
+            }
+        }
+        if (candidates.isEmpty()) {
+            com.example.vpn.TunnelKeepAliveService.stop(app)
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    connectionError = "$primaryFailureReason. No reachable fallback relays found right now — check mobile data or select a country.",
+                    connectionPhase = "Connection failed",
+                    handshakeProgress = 0f
+                )
+            }
+            return
+        }
+
+        val latestState = _uiState.value
+        val ovpnDns = if (latestState.useProfileDefaults) null else latestState.activeDnsPrimary
+        val ovpnMtu = if (latestState.useProfileDefaults) null else latestState.mtuSize
+        var connectedServer: com.example.model.VpnGateServer? = null
+        var lastOvpnErr = primaryFailureReason
+
+        for ((idx, server) in candidates.withIndex()) {
+            _uiState.update {
+                it.copy(
+                    connectionPhase = "Connecting ${server.countryName} encrypted TCP relay #${idx + 1}...",
+                    handshakeProgress = (0.72f + idx * 0.05f).coerceAtMost(0.92f)
+                )
+            }
+            val res = openVpn.connectServer(
+                server = server,
+                timeoutMs = 16_000L,
+                overrideDns = ovpnDns,
+                overrideMtu = ovpnMtu
+            )
+            if (res.isSuccess) {
+                connectedServer = server
+                break
+            } else {
+                lastOvpnErr = res.exceptionOrNull()?.message ?: "Relay ${server.ip} unreachable"
+            }
+        }
+
+        if (connectedServer != null) {
+            RealNetworkEngine.evictPooledConnections()
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.CONNECTED,
+                    connectionPhase = "${connectedServer.countryName} • TCP Fallback",
+                    connectionError = null,
+                    handshakeProgress = 1f,
+                    pingMs = connectedServer.pingMs ?: it.pingMs,
+                    connectedTimeSeconds = 0,
+                    dataTransferredMb = 0.0,
+                    peakDownloadMbps = 0.0,
+                    telemetrySourceLabel = "OPENVPN (${connectedServer.countryCode})",
+                    downloadHistory = List(20) { 0.0 },
+                    uploadHistory = List(20) { 0.0 },
+                    publicCountryCode = connectedServer.countryCode,
+                    publicCountry = connectedServer.countryName,
+                    publicCity = "",
+                    publicIsp = "OpenVPN • ${connectedServer.hostName}",
+                    publicIpAddress = connectedServer.ip,
+                    localCountryCode = preConnectCountryCode.ifBlank { it.localCountryCode },
+                    localCountryName = preConnectCountry.ifBlank { it.localCountryName },
+                    isFetchingIp = true,
+                    isVpnTransportActive = true,
+                    statusBannerMessage = "Connected via ${connectedServer.countryName} (carrier-friendly TCP mode)"
+                )
+            }
+            startTimerLoop()
+            schedulePostConnectIpRefresh(preConnectIp)
+        } else {
+            com.example.vpn.TunnelKeepAliveService.stop(app)
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    connectionError = "Unable to establish VPN ($primaryFailureReason; fallback: $lastOvpnErr). Please check mobile data or select another country.",
+                    connectionPhase = "Connection failed",
+                    handshakeProgress = 0f
+                )
+            }
+        }
     }
 
     fun disconnect() {
@@ -1068,6 +1211,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 ipRefreshJob?.cancel()
                 runCatching { wireGuard.disconnect() }
                 runCatching { openVpn.disconnect() }
+                RealNetworkEngine.evictPooledConnections()
                 com.example.vpn.TunnelKeepAliveService.stop(getApplication())
                 timerJob?.cancel()
                 recordSessionIfNeeded()
@@ -1158,7 +1302,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     dlMbps = ((dRx * 8.0) / elapsedSec) / 1_000_000.0
                     ulMbps = ((dTx * 8.0) / elapsedSec) / 1_000_000.0
                     sessionMbOverride = (ovpnStats.rxBytes + ovpnStats.txBytes) / 1_000_000.0
-                    val code = _uiState.value.selectedCountryCode.ifBlank { "VPN" }
+                    val activeOvpn = openVpn.session.value
+                    val code = _uiState.value.selectedCountryCode.ifBlank { activeOvpn.countryCode.ifBlank { "VPN" } }
                     sourceLabel = "OPENVPN ($code)"
                 } else {
                     wasWgUp = false
@@ -1177,7 +1322,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         ovpnSessionBytes += (dRx + dTx)
                         sessionMbOverride = ovpnSessionBytes / 1_000_000.0
-                        val code = _uiState.value.selectedCountryCode.ifBlank { "VPN" }
+                        val activeOvpn = openVpn.session.value
+                        val code = _uiState.value.selectedCountryCode.ifBlank { activeOvpn.countryCode.ifBlank { "VPN" } }
                         sourceLabel = "OPENVPN ($code)"
                     } else {
                         wasOvpnUp = false
@@ -1204,9 +1350,17 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 // Update persistent notification strictly ONLY while a VPN tunnel is actively connected
                 if (wgStats != null || ovpnUp) {
                     val cur = _uiState.value
-                    val code = cur.selectedCountryCode
+                    val activeOvpn = openVpn.session.value
+                    val code = cur.selectedCountryCode.ifBlank {
+                        if (ovpnUp) activeOvpn.countryCode else ""
+                    }
+                    val displayName = if (cur.selectedCountryCode.isBlank() && ovpnUp && activeOvpn.countryName.isNotBlank()) {
+                        activeOvpn.countryName
+                    } else {
+                        cur.activeLocationDisplayName
+                    }
                     val flag = if (code.isNotBlank()) com.example.model.countryCodeToFlag(code) else "⚡"
-                    val locTitle = if (flag.isNotBlank()) "$flag ${cur.activeLocationDisplayName}" else cur.activeLocationDisplayName
+                    val locTitle = if (flag.isNotBlank()) "$flag $displayName" else displayName
                     val speedText = String.format(Locale.US, "↓ %.1f Mbps  ↑ %.1f Mbps", roundedDl, roundedUl)
                     val uptimeText = formatSecondsCompact(cur.connectedTimeSeconds)
                     com.example.vpn.TunnelKeepAliveService.updateNotification(
@@ -1233,12 +1387,17 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private fun recordSessionIfNeeded() {
         val state = _uiState.value
         if (state.connectedTimeSeconds < 1) return
+        val isOvpnSession = state.selectedCountryCode.isNotBlank() ||
+            state.telemetrySourceLabel.startsWith("OPENVPN") ||
+            openVpn.isTunnelUp()
         val sessionName = if (state.selectedCountryCode.isNotBlank()) {
             state.activeLocationDisplayName
+        } else if (isOvpnSession) {
+            state.publicCountry.ifBlank { openVpn.session.value.countryName }.ifBlank { "OpenVPN TCP Relay" }
         } else {
             state.selectedProfile?.name?.replace("Cloudflare WARP (Auto)", "Auto Fastest") ?: "Auto Fastest"
         }
-        val proto = if (state.selectedCountryCode.isNotBlank()) "OpenVPN" else "WireGuard"
+        val proto = if (isOvpnSession) "OpenVPN" else "WireGuard"
         val endedAt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date())
         val log = SessionLogItem(
             id = UUID.randomUUID().toString(),
@@ -1276,7 +1435,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            val result = RealNetworkEngine.runCloudflareSpeedTest { update ->
+            val result = RealNetworkEngine.runCloudflareSpeedTest(getApplication()) { update ->
                 _uiState.update { st ->
                     val cur = st.speedTest
                     st.copy(
@@ -1502,9 +1661,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             if (manual) {
                 _uiState.update {
                     it.copy(
-                        statusBannerMessage = "Auto-links automatically when built via GitHub Actions",
+                        statusBannerMessage = "Automatic updates are enabled on official release builds",
                         update = it.update.copy(
-                            statusMessage = "Auto-configured when built via GitHub Actions"
+                            statusMessage = "Ready on official release builds"
                         )
                     )
                 }
@@ -1743,10 +1902,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 st.copy(
                     update = st.update.copy(
                         isDownloading = false,
-                        downloadErrorMessage = "No APK file was found in this release. Tap View Release to download manually.",
-                        statusMessage = "APK asset unavailable"
+                        downloadErrorMessage = "Update package is not available yet for this version. Please try again later.",
+                        statusMessage = "Update package unavailable"
                     ),
-                    statusBannerMessage = "No APK file found in release ${release.tagName}"
+                    statusBannerMessage = "Update package unavailable for ${release.tagName}"
                 )
             }
             return

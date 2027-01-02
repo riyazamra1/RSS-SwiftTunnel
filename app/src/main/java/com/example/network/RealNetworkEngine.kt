@@ -128,11 +128,38 @@ object RealNetworkEngine {
         }.getOrNull()
     }
 
+    fun evictPooledConnections() {
+        runCatching { httpClient.connectionPool.evictAll() }
+        runCatching { shortTimeoutClient.connectionPool.evictAll() }
+    }
+
+    private fun createSpeedTestClient(
+        context: Context?,
+        connectTimeoutSec: Long,
+        readTimeoutSec: Long
+    ): OkHttpClient {
+        val vpnNet = findActiveVpnNetwork(context) ?: return if (readTimeoutSec <= 10L) shortTimeoutClient else httpClient
+        return OkHttpClient.Builder()
+            .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .writeTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(2, 15, TimeUnit.SECONDS))
+            .cache(null)
+            .retryOnConnectionFailure(true)
+            .socketFactory(vpnNet.socketFactory)
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    return runCatching { vpnNet.getAllByName(hostname).toList() }
+                        .getOrElse { Dns.SYSTEM.lookup(hostname) }
+                }
+            })
+            .build()
+    }
+
     private fun createClientForIpLookup(context: Context?, forceFresh: Boolean): OkHttpClient {
         if (!forceFresh && context == null) return shortTimeoutClient
         if (forceFresh) {
-            runCatching { shortTimeoutClient.connectionPool.evictAll() }
-            runCatching { httpClient.connectionPool.evictAll() }
+            evictPooledConnections()
         }
         val vpnNet = findActiveVpnNetwork(context)
         return OkHttpClient.Builder()
@@ -388,9 +415,12 @@ object RealNetworkEngine {
     )
 
     suspend fun runCloudflareSpeedTest(
+        context: Context? = null,
         onProgress: suspend (SpeedProgressUpdate) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            val probeClient = createSpeedTestClient(context, 7, 8)
+            val transferClient = createSpeedTestClient(context, 8, 25)
             // 1. Real Ping & Jitter (5 probes with Cloudflare, 1.1.1.1, and Google generate_204 fallbacks)
             onProgress(
                 SpeedProgressUpdate(
@@ -418,7 +448,7 @@ object RealNetworkEngine {
                             .get()
                             .build()
                         val t0 = System.nanoTime()
-                        shortTimeoutClient.newCall(req).execute().use { resp ->
+                        probeClient.newCall(req).execute().use { resp ->
                             if (resp.isSuccessful) {
                                 val rtt = (System.nanoTime() - t0) / 1_000_000.0
                                 rtts.add(rtt)
@@ -509,7 +539,7 @@ object RealNetworkEngine {
                     var readBytes = 0L
                     var succeeded = false
 
-                    httpClient.newCall(dlReq).execute().use { resp ->
+                    transferClient.newCall(dlReq).execute().use { resp ->
                         if (!resp.isSuccessful) {
                             lastDownloadError = "${mirror.label} HTTP ${resp.code}"
                             return@use
@@ -636,7 +666,7 @@ object RealNetworkEngine {
                         .post(body)
                         .build()
 
-                    httpClient.newCall(ulReq).execute().use { resp ->
+                    transferClient.newCall(ulReq).execute().use { resp ->
                         if (resp.isSuccessful && ulSentBytes > 0L) {
                             val ulElapsedSec = ((System.nanoTime() - ulStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
                             finalUl = ((((ulSentBytes * 8.0) / ulElapsedSec) / 1_000_000.0) * 10.0).roundToInt() / 10.0
@@ -710,7 +740,7 @@ object RealNetworkEngine {
         checks[1] = checks[1].copy(status = SecurityCheckStatus.CHECKING, detail = "Querying api.ipify.org...")
         onStep(checks.toList())
 
-        val ipRes = fetchPublicIp()
+        val ipRes = fetchPublicIp(context, forceFresh = true)
         checks[1] = checks[1].copy(
             status = if (ipRes.isSuccess && vpnActive) SecurityCheckStatus.PASSED else SecurityCheckStatus.WARNING,
             detail = ipRes.fold(
@@ -721,9 +751,14 @@ object RealNetworkEngine {
         checks[2] = checks[2].copy(status = SecurityCheckStatus.CHECKING, detail = "Resolving cloudflare.com...")
         onStep(checks.toList())
 
+        val vpnNet = findActiveVpnNetwork(context)
         val dnsResult = runCatching {
             val t0 = System.nanoTime()
-            val addrs = InetAddress.getAllByName("cloudflare.com")
+            val addrs = if (vpnNet != null) {
+                runCatching { vpnNet.getAllByName("cloudflare.com") }.getOrElse { InetAddress.getAllByName("cloudflare.com") }
+            } else {
+                InetAddress.getAllByName("cloudflare.com")
+            }
             val ms = ((System.nanoTime() - t0) / 1_000_000.0).roundToInt()
             Pair(addrs.firstOrNull()?.hostAddress.orEmpty(), ms)
         }

@@ -393,13 +393,14 @@ fun SettingsScreen(
                 item {
                     val rel = uiState.update.availableRelease
                     val downloaded = uiState.update.isUpdateDownloaded
+                    val cleanTitle = com.example.update.GitHubUpdateManager.sanitizeReleaseTitle(rel.title, rel.tagName)
                     RssActionRow(
                         icon = Icons.Outlined.CloudDownload,
                         title = if (downloaded) "Ready to Install: ${rel.tagName}" else "Update Available: ${rel.tagName}",
                         subtitle = if (downloaded) {
-                            "${rel.title} • Already downloaded — tap to install"
+                            "$cleanTitle • Already downloaded — tap to install"
                         } else {
-                            "${rel.title} • Tap to download & install"
+                            "$cleanTitle • Tap to view What's New & update"
                         },
                         badge = if (downloaded) "INSTALL" else "NEW",
                         tone = RssTone.SUCCESS,

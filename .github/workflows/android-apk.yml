@@ -116,7 +116,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v1.0.${{ github.run_number }}"
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          if [ -n "$PREV_TAG" ]; then
+            NOTES=$(git log --no-merges --pretty=format:"- %s" "$PREV_TAG..HEAD" | head -n 8)
+          else
+            NOTES=$(git log --no-merges -n 6 --pretty=format:"- %s")
+          fi
+          if [ -z "$NOTES" ]; then
+            NOTES="- Performance, VPN reliability, and UI improvements"
+          fi
           gh release delete "$TAG" --yes >/dev/null 2>&1 || true
           gh release create "$TAG" app/build/outputs/apk/debug/*.apk \
             --title "RSS SwiftTunnel $TAG" \
-            --generate-notes
+            --notes "$NOTES"

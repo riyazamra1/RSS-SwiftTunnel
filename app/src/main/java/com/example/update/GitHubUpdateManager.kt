@@ -60,7 +60,7 @@ object GitHubUpdateManager {
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
         val slug = normalizeRepoSlug(rawRepo)
         if (!isValidRepoSlug(slug)) {
-            return@withContext UpdateCheckResult.Error("Auto-configured when built from GitHub Actions")
+            return@withContext UpdateCheckResult.Error("Automatic updates not configured for this build")
         }
 
         val endpoints = listOf(
@@ -81,13 +81,13 @@ object GitHubUpdateManager {
                 client.newCall(request).execute().use { response ->
                     when (response.code) {
                         404 -> {
-                            lastErrorMsg = "No GitHub releases published yet ($slug)"
+                            lastErrorMsg = "No app updates available yet"
                             return@use null
                         }
-                        403 -> return@withContext UpdateCheckResult.Error("GitHub API rate limit reached. Try again later.")
+                        403 -> return@withContext UpdateCheckResult.Error("Update server busy. Please try again later.")
                     }
                     if (!response.isSuccessful) {
-                        lastErrorMsg = "GitHub returned HTTP ${response.code}"
+                        lastErrorMsg = "Update server unavailable (HTTP ${response.code})"
                         return@use null
                     }
                     val jsonText = response.body?.string()?.trim().orEmpty()
@@ -109,18 +109,20 @@ object GitHubUpdateManager {
                     }
 
                     if (obj == null) {
-                        lastErrorMsg = "No GitHub releases published yet ($slug)"
+                        lastErrorMsg = "No app updates available yet"
                         return@use null
                     }
 
                     val tag = obj.optString("tag_name").trim()
                     if (tag.isEmpty()) {
-                        lastErrorMsg = "Latest release has no version tag"
+                        lastErrorMsg = "Latest update package has no version tag"
                         return@use null
                     }
                     val htmlUrl = obj.optString("html_url").trim()
-                    val title = obj.optString("name").trim().ifBlank { tag }
-                    val body = obj.optString("body").trim().ifBlank { "No release notes provided." }
+                    val rawTitle = obj.optString("name").trim().ifBlank { tag }
+                    val title = sanitizeReleaseTitle(rawTitle, tag)
+                    val rawBody = obj.optString("body").trim()
+                    val cleanBody = formatWhatsNewLines(rawBody).joinToString("\n")
                     val publishedAt = obj.optString("published_at").take(10)
 
                     var apkName: String? = null
@@ -155,11 +157,11 @@ object GitHubUpdateManager {
                         }
                     }
 
-                    val safeHtmlUrl = if (isSafeGitHubUrl(htmlUrl)) htmlUrl else "https://github.com/$slug/releases/latest"
+                    val safeHtmlUrl = if (isSafeGitHubUrl(htmlUrl)) htmlUrl else ""
                     val info = GitHubReleaseInfo(
                         tagName = tag,
                         title = title,
-                        body = body,
+                        body = cleanBody,
                         publishedAt = publishedAt,
                         htmlUrl = safeHtmlUrl,
                         apkName = apkName,
@@ -174,14 +176,82 @@ object GitHubUpdateManager {
                     }
                 }
             }.getOrElse { err ->
-                lastErrorMsg = err.message ?: "Unable to reach GitHub Releases"
+                lastErrorMsg = err.message ?: "Unable to check for updates right now"
                 null
             }
 
             if (result != null) return@withContext result
         }
 
-        UpdateCheckResult.Error(lastErrorMsg ?: "No GitHub releases found for $slug")
+        UpdateCheckResult.Error(lastErrorMsg ?: "No updates available right now")
+    }
+
+    fun sanitizeReleaseTitle(rawTitle: String, tagName: String): String {
+        val trimmed = rawTitle.trim()
+        val containsUrlOrSlug = trimmed.contains("http", ignoreCase = true) ||
+            trimmed.contains("github", ignoreCase = true) ||
+            trimmed.contains("/")
+        return when {
+            trimmed.isBlank() || containsUrlOrSlug -> "RSS SwiftTunnel $tagName"
+            trimmed.equals(tagName, ignoreCase = true) -> "RSS SwiftTunnel $tagName"
+            trimmed.contains("SwiftTunnel", ignoreCase = true) -> trimmed
+            else -> "RSS SwiftTunnel $tagName"
+        }
+    }
+
+    fun formatWhatsNewLines(rawBody: String): List<String> {
+        val fallback = listOf(
+            "Faster and more reliable VPN server connections",
+            "In-place update installation that preserves all saved settings",
+            "Performance, visual polish, and stability improvements"
+        )
+        if (rawBody.isBlank()) return fallback
+
+        val cleaned = rawBody
+            .replace("\r\n", "\n")
+            .lineSequence()
+            .mapNotNull { line ->
+                val trimmed = line.trim()
+                val lower = trimmed.lowercase()
+                if (trimmed.isBlank()) return@mapNotNull null
+                if (lower.startsWith("## ") || lower.startsWith("### ") || lower.startsWith("# ")) return@mapNotNull null
+                if (lower.contains("full changelog") || lower.contains("compare/")) return@mapNotNull null
+                if (lower.contains("new contributors") || lower.contains("made their first contribution")) return@mapNotNull null
+
+                var item = trimmed
+                    .replace(Regex("^[-*•+]\\s+"), "")
+                    .replace(Regex("^\\d+\\.\\s+"), "")
+                    // Strip "by @user in https://..." and bare GitHub URLs
+                    .replace(Regex("\\s+by\\s+@[A-Za-z0-9_-]+(?:\\s+in\\s+https?://\\S+)?", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("\\s+in\\s+https?://\\S+", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("https?://\\S+", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("@[A-Za-z0-9_-]+"), "")
+                    .replace(Regex("\\(#\\d+\\)"), "")
+                    .replace(Regex("`([^`]*)`"), "$1")
+                    .replace("**", "")
+                    .replace("__", "")
+                    .trim()
+                    .trimEnd('.', ' ', ',', ':')
+
+                val itemLower = item.lowercase()
+                if (item.isBlank() ||
+                    item.length < 4 ||
+                    itemLower == "what's changed" ||
+                    itemLower == "whats changed" ||
+                    itemLower == "release notes" ||
+                    itemLower.contains("github") ||
+                    itemLower.contains("repository")
+                ) {
+                    null
+                } else {
+                    item
+                }
+            }
+            .distinct()
+            .take(8)
+            .toList()
+
+        return if (cleaned.isNotEmpty()) cleaned else fallback
     }
 
     /**

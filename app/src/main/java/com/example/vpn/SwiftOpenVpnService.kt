@@ -1,7 +1,6 @@
 package com.example.vpn
 
 import android.app.Notification
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -32,6 +31,7 @@ import net.openvpn.ovpn3.ClientAPI_OpenVPNClient
 import net.openvpn.ovpn3.ClientAPI_ProvideCreds
 import net.openvpn.ovpn3.ClientAPI_StringVec
 import net.openvpn.ovpn3.DnsOptions
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -45,13 +45,13 @@ data class SwiftOvpnEngineState(
 /**
  * Direct in-process Android VpnService backed by OpenVPN 3 C++ (libovpn3.so).
  *
- * Fixes three critical bugs in the third-party OpenVPN wrapper that broke VPNGate relays:
- *  1. Enables legacy algorithms & insecure TLS cert profile (required for VPNGate's SHA-1 client
- *     certificates, AES-128-CBC data channel, and older SoftEther servers).
- *  2. Handles ALL OpenVPN 3 event names properly (so AUTH / ADD_ROUTES / INFO events never fall
- *     through to a bogus DISCONNECTED state that aborts valid handshakes).
- *  3. Runs in the main app process so real OpenVPN errors, live traffic stats, and full-color
- *     connected-only notifications work immediately with zero IPC lag.
+ * Key reliability fixes:
+ *  1. Uses OpenVPN 3's valid override strings ("tls_1_0", "insecure", enableLegacyAlgorithms=true)
+ *     plus safe eval_config fallback so VPNGate / SoftEther relays never fail TLS init.
+ *  2. Sanitizes pushed DNS servers (rejects unreachable RFC1918 LAN router DNS like 192.168.1.1)
+ *     and falls back to 1.1.1.1 / 1.0.0.1 / 8.8.8.8 so DNS never blackholes after TUN opens.
+ *  3. Deduplicates default routes, handles tun_builder_teardown cleanly, and guards session
+ *     generations so candidate retries never race with old stopSelf() calls.
  */
 class SwiftOpenVpnService : VpnService() {
 
@@ -76,13 +76,15 @@ class SwiftOpenVpnService : VpnService() {
                 val countryCode = intent.getStringExtra(EXTRA_COUNTRY_CODE).orEmpty()
                 val countryName = intent.getStringExtra(EXTRA_COUNTRY_NAME).orEmpty()
                 val serverIp = intent.getStringExtra(EXTRA_SERVER_IP).orEmpty()
+                val overrideDns = intent.getStringExtra(EXTRA_OVERRIDE_DNS)?.takeIf { it.isNotBlank() }
+                val overrideMtu = intent.getIntExtra(EXTRA_OVERRIDE_MTU, 0).takeIf { it in 1280..1500 }
                 if (ovpnConfig.isBlank()) {
                     emitState(VpnState.Status.DISCONNECTED, 0L, "Empty OpenVPN profile")
                     stopTunnelAndSelf("empty_config")
                     return START_NOT_STICKY
                 }
                 promoteSilentConnecting()
-                startTunnel(ovpnConfig, countryCode, countryName, serverIp)
+                startTunnel(ovpnConfig, countryCode, countryName, serverIp, overrideDns, overrideMtu)
                 return START_STICKY
             }
             else -> {
@@ -157,11 +159,41 @@ class SwiftOpenVpnService : VpnService() {
         }
     }
 
+    private fun buildOvpn3Config(
+        ovpnConfig: String,
+        tlsVersionOverride: String?,
+        tlsProfileOverride: String?
+    ): ClientAPI_Config {
+        return ClientAPI_Config().apply {
+            content = ovpnConfig
+            tunPersist = true
+            compressionMode = "asym"
+            info = true
+            connTimeout = 16
+            googleDnsFallback = true
+            allowLocalLanAccess = false
+            retryOnAuthFailed = false
+            enableRouteEmulation = false
+            // Critical for VPNGate / SoftEther relays (SHA-1 certs & AES-128-CBC)
+            enableLegacyAlgorithms = true
+            enableNonPreferredDCAlgorithms = true
+            if (!tlsProfileOverride.isNullOrBlank()) {
+                tlsCertProfileOverride = tlsProfileOverride
+            }
+            if (!tlsVersionOverride.isNullOrBlank()) {
+                tlsVersionMinOverride = tlsVersionOverride
+            }
+            guiVersion = "SwiftTunnel/2.0"
+        }
+    }
+
     private fun startTunnel(
         ovpnConfig: String,
         countryCode: String,
         countryName: String,
-        serverIp: String
+        serverIp: String,
+        overrideDns: String?,
+        overrideMtu: Int?
     ) {
         if (!ensureNativeLoaded()) {
             val msg = nativeLoadError ?: "OpenVPN native library failed to load"
@@ -191,7 +223,9 @@ class SwiftOpenVpnService : VpnService() {
                 generation = myGen,
                 countryCode = countryCode,
                 countryName = countryName,
-                serverIp = serverIp
+                serverIp = serverIp,
+                overrideDns = overrideDns,
+                overrideMtu = overrideMtu
             )
             synchronized(clientLock) {
                 if (sessionGen.get() != myGen) return@Thread
@@ -201,25 +235,25 @@ class SwiftOpenVpnService : VpnService() {
             }
 
             try {
-                val config = ClientAPI_Config().apply {
-                    content = ovpnConfig
-                    tunPersist = true
-                    compressionMode = "asym"
-                    info = true
-                    connTimeout = 12
-                    googleDnsFallback = true
-                    allowLocalLanAccess = false
-                    retryOnAuthFailed = false
-                    enableRouteEmulation = false
-                    // Critical for VPNGate / SoftEther relays (SHA-1 certs & AES-128-CBC)
-                    enableLegacyAlgorithms = true
-                    enableNonPreferredDCAlgorithms = true
-                    tlsCertProfileOverride = "insecure"
-                    tlsVersionMinOverride = "1.0"
-                    guiVersion = "SwiftTunnel/1.0"
+                // OpenVPN 3 expects "tls_1_0" (NOT "1.0"!) for tlsVersionMinOverride.
+                // Fall back automatically if any build rejects an override string.
+                val configCandidates = listOf(
+                    "tls_1_0" to "insecure",
+                    null to "insecure",
+                    null to "legacy",
+                    null to null
+                )
+                var eval = client.eval_config(
+                    buildOvpn3Config(ovpnConfig, configCandidates[0].first, configCandidates[0].second)
+                )
+                if (eval.error) {
+                    Log.w(TAG, "Primary eval_config failed (${eval.message}); trying compatibility fallbacks")
+                    for ((tlsVer, tlsProf) in configCandidates.drop(1)) {
+                        eval = client.eval_config(buildOvpn3Config(ovpnConfig, tlsVer, tlsProf))
+                        if (!eval.error) break
+                    }
                 }
 
-                val eval = client.eval_config(config)
                 if (eval.error) {
                     val errMsg = eval.message.ifBlank { "Invalid OpenVPN config" }
                     Log.e(TAG, "eval_config error: $errMsg")
@@ -233,7 +267,7 @@ class SwiftOpenVpnService : VpnService() {
                     Log.w(TAG, "Config assumes external PKI")
                 }
 
-                // Supply VPNGate's public credentials proactively if requested
+                // Supply VPNGate's public credentials proactively
                 val creds = ClientAPI_ProvideCreds().apply {
                     username = "vpn"
                     password = "vpn"
@@ -255,6 +289,13 @@ class SwiftOpenVpnService : VpnService() {
                             VpnState.Status.DISCONNECTED,
                             0L,
                             client.lastErrorMessage ?: "Connection closed by server"
+                        )
+                    } else if (engineState.value.status == VpnState.Status.CONNECTED && !isStopping.get()) {
+                        // connect() returned after tunnel closed unexpectedly
+                        emitState(
+                            VpnState.Status.DISCONNECTED,
+                            0L,
+                            client.lastErrorMessage ?: "VPN tunnel closed"
                         )
                     }
                 }
@@ -327,12 +368,18 @@ class SwiftOpenVpnService : VpnService() {
         serviceScope.launch {
             stopClientInternal()
             if (sessionGen.get() != stopGen) return@launch
-            emitState(VpnState.Status.DISCONNECTED, 0L, engineState.value.lastError.takeIf { reason != "user_disconnect" && reason != "idle" })
+            emitState(
+                VpnState.Status.DISCONNECTED,
+                0L,
+                engineState.value.lastError.takeIf { reason != "user_disconnect" && reason != "idle" }
+            )
             runCatching {
                 ServiceCompat.stopForeground(this@SwiftOpenVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
             }
             TunnelKeepAliveService.cancelAllVpnNotifications(applicationContext)
-            stopSelf()
+            if (sessionGen.get() == stopGen) {
+                stopSelf()
+            }
         }
     }
 
@@ -341,7 +388,9 @@ class SwiftOpenVpnService : VpnService() {
         private val generation: Long,
         private val countryCode: String,
         private val countryName: String,
-        private val serverIp: String
+        private val serverIp: String,
+        private val overrideDns: String?,
+        private val overrideMtu: Int?
     ) : ClientAPI_OpenVPNClient() {
 
         @Volatile
@@ -349,7 +398,7 @@ class SwiftOpenVpnService : VpnService() {
             private set
 
         private var builder: Builder? = null
-        private var currentMtu: Int = 1400
+        private var currentMtu: Int = overrideMtu ?: 1380
         private var hasAddedAddress: Boolean = false
         private var hasAddedIpv6Address: Boolean = false
         private val dnsServers = LinkedHashSet<String>()
@@ -368,7 +417,7 @@ class SwiftOpenVpnService : VpnService() {
             }
             hasAddedAddress = false
             hasAddedIpv6Address = false
-            currentMtu = 1400
+            currentMtu = overrideMtu ?: 1380
             dnsServers.clear()
             includeRoutes.clear()
             excludeRoutes.clear()
@@ -389,7 +438,8 @@ class SwiftOpenVpnService : VpnService() {
         }
 
         override fun tun_builder_set_mtu(mtu: Int): Boolean {
-            currentMtu = mtu.coerceIn(1280, 1500)
+            val base = overrideMtu ?: mtu
+            currentMtu = base.coerceIn(1280, 1500)
             builder?.setMtu(currentMtu)
             return true
         }
@@ -456,7 +506,9 @@ class SwiftOpenVpnService : VpnService() {
                     val addrs = srv?.addresses ?: continue
                     for (da in addrs) {
                         val ip = da?.address?.trim().orEmpty()
-                        if (ip.isNotBlank()) dnsServers.add(ip)
+                        if (ip.isNotBlank() && isPublicRoutableDns(ip)) {
+                            dnsServers.add(ip)
+                        }
                     }
                 }
             }.onFailure { e ->
@@ -469,6 +521,18 @@ class SwiftOpenVpnService : VpnService() {
             return ClientAPI_StringVec()
         }
 
+        override fun tun_builder_set_allow_family(af: Int, allow: Boolean): Boolean = true
+
+        override fun tun_builder_teardown(disconnect: Boolean) {
+            Log.d(TAG, "tun_builder_teardown(disconnect=$disconnect)")
+            builder = null
+            dnsServers.clear()
+            includeRoutes.clear()
+            excludeRoutes.clear()
+            hasAddedAddress = false
+            hasAddedIpv6Address = false
+        }
+
         override fun tun_builder_establish(): Int {
             val b = builder ?: return -1
             if (!hasAddedAddress) {
@@ -476,19 +540,28 @@ class SwiftOpenVpnService : VpnService() {
                 return -1
             }
 
-            if (rerouteIpv4 || includeRoutes.none { !it.third }) {
+            // Use clean default routes; avoid adding duplicate 0.0.0.0/1 + 128.0.0.0/1 on top of 0.0.0.0/0
+            val addDefaultIpv4 = rerouteIpv4 || includeRoutes.none { !it.third }
+            if (addDefaultIpv4) {
                 runCatching { b.addRoute("0.0.0.0", 0) }
             }
             if (rerouteIpv6 && hasAddedIpv6Address) {
                 runCatching { b.addRoute("::", 0) }
             }
             for ((addr, prefix, isV6) in includeRoutes) {
-                if (!isV6 || hasAddedIpv6Address) {
-                    runCatching { b.addRoute(addr, prefix) }
+                if (isV6 && !hasAddedIpv6Address) continue
+                // Skip redundant split-default routes when 0.0.0.0/0 is already active
+                if (addDefaultIpv4 && !isV6 && ((addr == "0.0.0.0" && (prefix == 0 || prefix == 1)) || (addr == "128.0.0.0" && prefix == 1))) {
+                    continue
                 }
+                if (rerouteIpv6 && isV6 && ((addr == "::" && (prefix == 0 || prefix == 1)) || (addr == "8000::" && prefix == 1))) {
+                    continue
+                }
+                runCatching { b.addRoute(addr, prefix) }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                for ((addr, prefix, _) in excludeRoutes) {
+                for ((addr, prefix, isV6) in excludeRoutes) {
+                    if (isV6 && !hasAddedIpv6Address) continue
                     runCatching {
                         val inet = InetAddress.getByName(addr)
                         b.excludeRoute(IpPrefix(inet, prefix))
@@ -496,11 +569,21 @@ class SwiftOpenVpnService : VpnService() {
                 }
             }
 
-            if (dnsServers.isEmpty()) {
-                dnsServers.add("1.1.1.1")
-                dnsServers.add("1.0.0.1")
+            // Always guarantee reachable public DNS (many home SoftEther relays push 192.168.1.1 which blackholes lookups)
+            val effectiveDns = LinkedHashSet<String>()
+            overrideDns?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }?.forEach {
+                if (isPublicRoutableDns(it)) effectiveDns.add(it)
             }
-            for (dns in dnsServers) {
+            dnsServers.filter { isPublicRoutableDns(it) }.forEach { effectiveDns.add(it) }
+            if (effectiveDns.isEmpty()) {
+                effectiveDns.add("1.1.1.1")
+                effectiveDns.add("8.8.8.8")
+            } else if (effectiveDns.size == 1) {
+                if (!effectiveDns.contains("1.1.1.1")) effectiveDns.add("1.1.1.1")
+                else effectiveDns.add("1.0.0.1")
+            }
+            for (dns in effectiveDns) {
+                if (!hasAddedIpv6Address && dns.contains(':')) continue
                 runCatching { b.addDnsServer(dns) }
             }
 
@@ -565,13 +648,11 @@ class SwiftOpenVpnService : VpnService() {
                 "ASSIGN_IP", "ADD_ROUTES", "AUTH", "AUTH_PENDING", "RECONNECTING",
                 "RESUME", "PAUSE", "CLIENT_SETUP", "TCP_CONNECT_ERROR", "INFO", "WARN",
                 "COMPRESSION_ENABLED" -> {
-                    // Keep CONNECTING state cleanly — do NOT emit bogus DISCONNECTED!
                     if (engineState.value.status != VpnState.Status.CONNECTED) {
                         emitState(VpnState.Status.CONNECTING, 0L, lastErrorMessage)
                     }
                 }
                 else -> {
-                    // Unknown informational events must NOT kill an active handshake
                     if (ev.fatal) {
                         emitState(VpnState.Status.DISCONNECTED, 0L, lastErrorMessage ?: name)
                     }
@@ -612,6 +693,8 @@ class SwiftOpenVpnService : VpnService() {
         private const val EXTRA_COUNTRY_CODE = "extra_country_code"
         private const val EXTRA_COUNTRY_NAME = "extra_country_name"
         private const val EXTRA_SERVER_IP = "extra_server_ip"
+        private const val EXTRA_OVERRIDE_DNS = "extra_override_dns"
+        private const val EXTRA_OVERRIDE_MTU = "extra_override_mtu"
 
         @Volatile
         private var nativeLoaded = false
@@ -622,6 +705,27 @@ class SwiftOpenVpnService : VpnService() {
 
         private val _engineState = MutableStateFlow(SwiftOvpnEngineState())
         val engineState: StateFlow<SwiftOvpnEngineState> = _engineState.asStateFlow()
+
+        internal fun isPublicRoutableDns(ip: String): Boolean {
+            val trimmed = ip.trim()
+            if (trimmed.isBlank()) return false
+            return runCatching {
+                val addr = InetAddress.getByName(trimmed)
+                if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+                    addr.isSiteLocalAddress || addr.isMulticastAddress
+                ) {
+                    return@runCatching false
+                }
+                if (addr is Inet4Address) {
+                    val b = addr.address
+                    val first = b[0].toInt() and 0xFF
+                    val second = b[1].toInt() and 0xFF
+                    // Reject 100.64.0.0/10 CGNAT & 0.0.0.0/8 & 192.0.0.0/24
+                    if (first == 0 || (first == 100 && second in 64..127)) return@runCatching false
+                }
+                true
+            }.getOrDefault(false)
+        }
 
         private fun emitState(status: VpnState.Status, sinceMs: Long, error: String?) {
             _engineState.value = SwiftOvpnEngineState(
@@ -662,7 +766,12 @@ class SwiftOpenVpnService : VpnService() {
             }.getOrNull()
         }
 
-        fun startConnect(context: Context, server: VpnGateServer) {
+        fun startConnect(
+            context: Context,
+            server: VpnGateServer,
+            overrideDns: String? = null,
+            overrideMtu: Int? = null
+        ) {
             emitState(VpnState.Status.CONNECTING, 0L, null)
             val intent = Intent(context, SwiftOpenVpnService::class.java).apply {
                 action = ACTION_CONNECT
@@ -670,6 +779,8 @@ class SwiftOpenVpnService : VpnService() {
                 putExtra(EXTRA_COUNTRY_CODE, server.countryCode)
                 putExtra(EXTRA_COUNTRY_NAME, server.countryName)
                 putExtra(EXTRA_SERVER_IP, server.ip)
+                if (!overrideDns.isNullOrBlank()) putExtra(EXTRA_OVERRIDE_DNS, overrideDns)
+                if (overrideMtu != null) putExtra(EXTRA_OVERRIDE_MTU, overrideMtu)
             }
             ContextCompat.startForegroundService(context, intent)
         }

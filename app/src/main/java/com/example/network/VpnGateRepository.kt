@@ -7,32 +7,41 @@ import com.example.model.VpnGateServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
  * Fetches live, real multi-country OpenVPN servers from VPNGate and fast mirrors.
- * Uses first-success-wins racing so countries appear in <1s over mobile data,
- * persists the latest directory to disk for instant startup display, normalizes
- * .ovpn configs strictly for OpenVPN 3 Android, and probes TCP reachability.
+ * Waits cleanly for the official live VPNGate directory so stale mirror relays do not
+ * shadow working live servers, persists the latest directory to disk for instant startup,
+ * normalizes .ovpn configs strictly for OpenVPN 3 Android, and probes REAL OpenVPN
+ * protocol handshakes (both TCP and UDP) before connecting.
  */
 object VpnGateRepository {
 
     private const val CACHE_FILE_NAME = "vpngate_directory_cache.csv"
     private const val SEED_ASSET_NAME = "vpngate_seed.csv"
+
+    private val random = SecureRandom()
 
     private val cdnClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(7, TimeUnit.SECONDS)
@@ -41,26 +50,31 @@ object VpnGateRepository {
         .build()
 
     private val directClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
     @Volatile
     private var cachedGroups: List<CountryLocationGroup> = emptyList()
 
-    // Prioritized live endpoints (verified HTTP 200; removed redirecting statically.io)
+    private data class FeedEndpoint(
+        val url: String,
+        val isCdn: Boolean,
+        val isOfficial: Boolean
+    )
+
     private val fastEndpoints = listOf(
-        "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv" to true,
-        "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv" to true,
-        "https://www.vpngate.net/api/iphone/" to false,
-        "https://download.vpngate.jp/api/iphone/" to false
+        FeedEndpoint("https://www.vpngate.net/api/iphone/", isCdn = false, isOfficial = true),
+        FeedEndpoint("https://download.vpngate.jp/api/iphone/", isCdn = false, isOfficial = true),
+        FeedEndpoint("https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv", isCdn = true, isOfficial = false),
+        FeedEndpoint("https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv", isCdn = true, isOfficial = false)
     )
 
     fun loadCachedGroupsFromDisk(context: Context): List<CountryLocationGroup> {
         if (cachedGroups.isNotEmpty()) return cachedGroups
-        // 1. Try recently fetched live directory saved on device (expire after 2h so dead relays from old installs never persist)
-        val maxCacheAgeMs = 2L * 60L * 60L * 1000L
+        // Expire cached directory after 90 minutes so offline/dead relays do not linger
+        val maxCacheAgeMs = 90L * 60L * 1000L
         val diskGroups = runCatching {
             val file = File(context.filesDir, CACHE_FILE_NAME)
             val isFresh = (System.currentTimeMillis() - file.lastModified()) in 0L..maxCacheAgeMs
@@ -69,7 +83,6 @@ object VpnGateRepository {
             groupAndRankServers(parseCsvToServers(rawCsv))
         }.getOrDefault(emptyList())
 
-        // 2. Fall back to bundled real VPNGate snapshot so countries open in 0ms with zero spinner
         val resolved = if (diskGroups.isNotEmpty()) {
             diskGroups
         } else {
@@ -95,28 +108,35 @@ object VpnGateRepository {
     }
 
     /**
-     * Fetches live endpoints in parallel, taking the first valid directory immediately
-     * (plus a brief grace window to combine sibling live mirrors) while never re-injecting
-     * dead stale seed countries into the live directory.
+     * Fetches live endpoints in parallel, waiting up to 5s after the fast mirror for an
+     * official VPNGate feed so fresh live relays take precedence over stale mirror entries.
      */
     suspend fun fetchCountryGroups(context: Context? = null): Result<List<CountryLocationGroup>> =
         withContext(Dispatchers.IO) {
             var lastError: Throwable? = null
-            val liveFeeds = java.util.Collections.synchronizedList(
-                mutableListOf<Pair<String, List<CountryLocationGroup>>>()
+            data class LoadedFeed(
+                val isOfficial: Boolean,
+                val rawCsv: String,
+                val groups: List<CountryLocationGroup>
             )
+            val liveFeeds = java.util.Collections.synchronizedList(mutableListOf<LoadedFeed>())
 
             coroutineScope {
                 val firstWinner = CompletableDeferred<Unit>()
-                val remaining = AtomicInteger(fastEndpoints.size)
+                val remainingTotal = AtomicInteger(fastEndpoints.size)
+                val remainingOfficial = AtomicInteger(fastEndpoints.count { it.isOfficial })
+                val hasOfficialSuccess = AtomicBoolean(false)
 
-                val jobs = fastEndpoints.map { (url, isCdn) ->
+                val jobs = fastEndpoints.map { endpoint ->
                     launch {
-                        val client = if (isCdn) cdnClient else directClient
-                        val res = fetchRawCsvAndParse(url, client)
+                        val client = if (endpoint.isCdn) cdnClient else directClient
+                        val res = fetchRawCsvAndParse(endpoint.url, client)
                         res.fold(
                             onSuccess = { pair ->
-                                liveFeeds.add(pair)
+                                liveFeeds.add(LoadedFeed(endpoint.isOfficial, pair.first, pair.second))
+                                if (endpoint.isOfficial) {
+                                    hasOfficialSuccess.set(true)
+                                }
                                 firstWinner.complete(Unit)
                             },
                             onFailure = { err ->
@@ -125,7 +145,10 @@ object VpnGateRepository {
                                 }
                             }
                         )
-                        if (remaining.decrementAndGet() == 0) {
+                        if (endpoint.isOfficial) {
+                            remainingOfficial.decrementAndGet()
+                        }
+                        if (remainingTotal.decrementAndGet() == 0) {
                             firstWinner.complete(Unit)
                         }
                     }
@@ -133,11 +156,11 @@ object VpnGateRepository {
 
                 try {
                     firstWinner.await()
-                    // Brief grace window so sibling live mirrors can enrich extra online countries
-                    if (liveFeeds.isNotEmpty() && remaining.get() > 0) {
-                        kotlinx.coroutines.withTimeoutOrNull(1200L) {
-                            while (remaining.get() > 0) {
-                                kotlinx.coroutines.delay(80L)
+                    // Allow official live VPNGate feeds up to 5s to arrive if a fast mirror won first
+                    if (liveFeeds.isNotEmpty() && !hasOfficialSuccess.get() && remainingOfficial.get() > 0) {
+                        withTimeoutOrNull(5000L) {
+                            while (!hasOfficialSuccess.get() && remainingOfficial.get() > 0 && remainingTotal.get() > 0) {
+                                delay(100L)
                             }
                         }
                     }
@@ -147,10 +170,14 @@ object VpnGateRepository {
             }
 
             if (liveFeeds.isNotEmpty()) {
-                val combinedServers = liveFeeds
-                    .flatMap { (_, groups) -> groups.flatMap { it.servers } }
+                // Prioritize official feeds first so fresher IPs/configs win deduplication
+                val sortedFeeds = synchronized(liveFeeds) {
+                    liveFeeds.sortedByDescending { it.isOfficial }
+                }
+                val combinedServers = sortedFeeds
+                    .flatMap { feed -> feed.groups.flatMap { it.servers } }
                 val liveGroups = groupAndRankServers(combinedServers)
-                val primaryRaw = liveFeeds.first().first
+                val primaryRaw = sortedFeeds.first().rawCsv
                 cachedGroups = liveGroups
                 saveCacheToDisk(context, primaryRaw)
                 Result.success(liveGroups)
@@ -167,69 +194,168 @@ object VpnGateRepository {
         }
 
     /**
-     * Probes TCP remotes in parallel so dead/refused relays are skipped immediately.
-     * Returns emptyList() if all candidates are unreachable TCP relays so the UI
-     * never hangs 18+ seconds on a dead server.
+     * Probes real OpenVPN handshakes (`P_CONTROL_HARD_RESET_CLIENT_V2`) across both TCP and UDP
+     * relays in parallel so dead, blocked, or RST-dropping relays are rejected immediately.
+     * Ranks carrier-friendly TCP relays (especially ports 443/992/995) ahead of UDP when verified.
      */
     suspend fun pickFastestReachableServers(
         servers: List<VpnGateServer>,
-        maxCandidates: Int = 5
+        maxCandidates: Int = 6
     ): List<VpnGateServer> = withContext(Dispatchers.IO) {
         if (servers.isEmpty()) return@withContext emptyList()
-        val pool = servers.take(12)
+        val pool = servers.take(16)
+        data class ProbeOutcome(
+            val server: VpnGateServer,
+            val rttMs: Int?,
+            val isTcp: Boolean,
+            val port: Int
+        )
         val probeResults = coroutineScope {
             pool.map { server ->
                 async {
-                    val endpoint = parseRemoteEndpoint(server.ovpnConfig)
-                    val isTcp = server.ovpnConfig.lineSequence().any { line ->
-                        line.trim().lowercase().startsWith("proto tcp")
-                    }
-                    val reachable = if (isTcp && endpoint != null) {
-                        measureTcpReachabilityMs(endpoint.first, endpoint.second, timeoutMs = 2600)
+                    val (isTcp, endpoint) = parseRemoteProtocolAndEndpoint(server.ovpnConfig)
+                    val rttMs = if (endpoint != null) {
+                        probeOpenVpnHandshakeMs(
+                            host = endpoint.first,
+                            port = endpoint.second,
+                            isTcp = isTcp,
+                            timeoutMs = 2600
+                        )
                     } else {
-                        0
+                        null
                     }
-                    Triple(server, reachable, isTcp)
+                    ProbeOutcome(
+                        server = server,
+                        rttMs = rttMs,
+                        isTcp = isTcp,
+                        port = endpoint?.second ?: 0
+                    )
                 }
             }.awaitAll()
         }
 
-        val reachableTcp = probeResults
-            .filter { it.third && it.second != null }
+        return@withContext probeResults
+            .filter { it.rttMs != null }
             .sortedWith(
-                compareByDescending<Triple<VpnGateServer, Int?, Boolean>> { it.first.speedMbps }
-                    .thenBy { it.second ?: Int.MAX_VALUE }
+                compareBy<ProbeOutcome> { outcome ->
+                    when {
+                        outcome.isTcp && outcome.port in setOf(443, 992, 995, 465, 8443) -> 0
+                        outcome.isTcp -> 1
+                        else -> 2
+                    }
+                }
+                    .thenBy { it.rttMs ?: Int.MAX_VALUE }
+                    .thenByDescending { it.server.speedMbps }
             )
-            .map { it.first }
-
-        val udpFallback = probeResults
-            .filter { !it.third }
-            .map { it.first }
-
-        return@withContext (reachableTcp + udpFallback).take(maxCandidates)
+            .map { it.server }
+            .take(maxCandidates)
     }
 
-    internal fun parseRemoteEndpoint(ovpn: String): Pair<String, Int>? {
-        for (line in ovpn.lineSequence()) {
-            val parts = line.trim().split(Regex("\\s+"))
-            if (parts.size >= 3 && parts[0].equals("remote", ignoreCase = true)) {
-                val host = parts[1].trim()
-                val port = parts[2].trim().toIntOrNull() ?: continue
-                if (host.isNotBlank() && port in 1..65535) return host to port
+    /**
+     * Picks top verified OpenVPN candidates across the highest-speed countries for automatic
+     * carrier-block fallback when WireGuard UDP is blocked by a mobile ISP.
+     */
+    suspend fun pickBestGlobalOpenVpnCandidates(
+        groups: List<CountryLocationGroup>,
+        maxCandidates: Int = 6
+    ): List<VpnGateServer> = withContext(Dispatchers.IO) {
+        val candidatePool = groups
+            .take(6)
+            .flatMap { group -> group.servers.take(3) }
+            .distinctBy { it.ip }
+        pickFastestReachableServers(candidatePool, maxCandidates = maxCandidates)
+    }
+
+    internal fun parseRemoteEndpoint(ovpn: String): Pair<String, Int>? =
+        parseRemoteProtocolAndEndpoint(ovpn).second
+
+    internal fun parseRemoteProtocolAndEndpoint(ovpn: String): Pair<Boolean, Pair<String, Int>?> {
+        var isTcp = false
+        var endpoint: Pair<String, Int>? = null
+        for (rawLine in ovpn.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) continue
+            val parts = trimmed.split(Regex("\\s+"))
+            when {
+                parts[0].equals("proto", ignoreCase = true) && parts.size >= 2 -> {
+                    isTcp = parts[1].lowercase().startsWith("tcp")
+                }
+                parts[0].equals("remote", ignoreCase = true) && parts.size >= 3 && endpoint == null -> {
+                    val host = parts[1].trim()
+                    val port = parts[2].trim().toIntOrNull()
+                    if (host.isNotBlank() && port != null && port in 1..65535) {
+                        endpoint = host to port
+                    }
+                }
             }
         }
-        return null
+        return isTcp to endpoint
     }
 
-    private fun measureTcpReachabilityMs(host: String, port: Int, timeoutMs: Int): Int? {
-        return try {
-            val start = System.nanoTime()
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), timeoutMs)
+    internal fun buildOpenVpnHardResetV2Packet(): ByteArray {
+        val pkt = ByteArray(14)
+        pkt[0] = (7 shl 3).toByte() // P_CONTROL_HARD_RESET_CLIENT_V2 (opcode = 7, key_id = 0)
+        val sid = ByteArray(8)
+        random.nextBytes(sid)
+        System.arraycopy(sid, 0, pkt, 1, 8)
+        // pkt[9] = 0x00 (packet_id_array_len = 0), pkt[10..13] = 0 (packet_id = 0)
+        return pkt
+    }
+
+    internal fun isValidOpenVpnControlOpcode(opcode: Int): Boolean =
+        opcode == 5 || opcode == 7 || opcode == 8 || opcode == 9
+
+    private fun probeOpenVpnHandshakeMs(
+        host: String,
+        port: Int,
+        isTcp: Boolean,
+        timeoutMs: Int
+    ): Int? {
+        val resetPkt = buildOpenVpnHardResetV2Packet()
+        return if (isTcp) {
+            try {
+                val startNs = System.nanoTime()
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), timeoutMs)
+                    socket.soTimeout = timeoutMs
+                    val framed = ByteArray(2 + resetPkt.size)
+                    framed[0] = ((resetPkt.size shr 8) and 0xFF).toByte()
+                    framed[1] = (resetPkt.size and 0xFF).toByte()
+                    System.arraycopy(resetPkt, 0, framed, 2, resetPkt.size)
+                    val out = socket.getOutputStream()
+                    out.write(framed)
+                    out.flush()
+
+                    val buf = ByteArray(64)
+                    val read = socket.getInputStream().read(buf)
+                    if (read < 3) return null
+                    val opcode = (buf[2].toInt() and 0xFF) shr 3
+                    if (!isValidOpenVpnControlOpcode(opcode)) return null
+                }
+                ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+            } catch (_: Throwable) {
+                null
             }
-            ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
-        } catch (_: Throwable) {
-            null
+        } else {
+            var socket: DatagramSocket? = null
+            try {
+                val startNs = System.nanoTime()
+                val addr = InetAddress.getByName(host)
+                socket = DatagramSocket()
+                socket.soTimeout = timeoutMs
+                socket.send(DatagramPacket(resetPkt, resetPkt.size, addr, port))
+                val recvBuf = ByteArray(128)
+                val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
+                socket.receive(recvPkt)
+                if (recvPkt.length < 14) return null
+                val opcode = (recvBuf[0].toInt() and 0xFF) shr 3
+                if (!isValidOpenVpnControlOpcode(opcode)) return null
+                ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { socket?.close() }
+            }
         }
     }
 
@@ -273,7 +399,7 @@ object VpnGateRepository {
         if (servers.isEmpty()) return emptyList()
         val dedupedByIp = servers
             .groupBy { it.ip }
-            .mapNotNull { (_, list) -> list.maxByOrNull { it.speedMbps } }
+            .mapNotNull { (_, list) -> list.firstOrNull() }
 
         return dedupedByIp
             .groupBy { it.countryCode }
@@ -345,13 +471,6 @@ object VpnGateRepository {
         return servers
     }
 
-    /**
-     * Normalizes VPNGate .ovpn configs strictly for OpenVPN 3 C++ (`libovpn3.so`) on Android:
-     *  - Removes inline `<auth-user-pass>` blocks & bare `auth-user-pass` lines.
-     *  - Adds explicit `data-ciphers` & `data-ciphers-fallback` matching the server's `cipher`.
-     *  - Removes desktop/Windows-only directives.
-     *  - Ensures full tunnel routing (`redirect-gateway def1`) and reliable DNS (`1.1.1.1` / `1.0.0.1`).
-     */
     internal fun normalizeOvpnForMobile(raw: String): String {
         val normalizedNewlines = raw.replace("\r\n", "\n").replace("\r", "\n")
         var insideAuthUserPassBlock = false

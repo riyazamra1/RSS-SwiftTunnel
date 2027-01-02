@@ -44,25 +44,33 @@ fun UpdateAvailableDialog(
     isAlreadyDownloaded: Boolean = false,
     onStartDownload: (GitHubReleaseInfo) -> Unit,
     onInstallUpdate: () -> Unit = {},
-    onOpenUrl: (String) -> Unit,
     onSkipVersion: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sizeMb = if (release.apkSizeBytes > 0L) {
         String.format(Locale.US, "%.1f MB", release.apkSizeBytes / 1_048_576.0)
     } else null
+    val displayTitle = com.example.update.GitHubUpdateManager.sanitizeReleaseTitle(
+        release.title,
+        release.tagName
+    )
+    val whatsNewLines = com.example.update.GitHubUpdateManager.formatWhatsNewLines(release.body)
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 RssStatusBadge(
-                    label = "New Release ${release.tagName}",
+                    label = if (isAlreadyDownloaded) {
+                        "Ready to Install • ${release.tagName}"
+                    } else {
+                        "Update Available • ${release.tagName}"
+                    },
                     tone = RssTone.SUCCESS,
                     showDot = true
                 )
                 Text(
-                    text = release.title,
+                    text = displayTitle,
                     style = MaterialTheme.typography.titleLarge
                 )
             }
@@ -71,86 +79,107 @@ fun UpdateAvailableDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 360.dp)
+                    .heightIn(max = 380.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(RssSpacing.xs)
+                verticalArrangement = Arrangement.spacedBy(RssSpacing.sm)
             ) {
-                Text(
-                    text = "Installed: v${BuildConfig.VERSION_NAME} → Latest: ${release.tagName}" +
-                        if (release.publishedAt.isNotBlank()) " (${release.publishedAt})" else "",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = JetBrainsMonoFamily,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME} → ${release.tagName}",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    val metaSuffix = listOfNotNull(
+                        sizeMb,
+                        release.publishedAt.takeIf { it.isNotBlank() }
+                    ).joinToString(" • ")
+                    if (metaSuffix.isNotBlank()) {
+                        Text(
+                            text = metaSuffix,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
 
+                // Clean "What's New" section (no repository URLs or developer metadata)
                 Surface(
                     shape = RssShapes.tile,
-                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.65f),
+                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.68f),
                     border = BorderStroke(RssSizes.borderThin, SwiftTheme.colors.cardBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = release.body,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(RssSpacing.sm)
-                    )
-                }
-
-                if (release.apkName != null) {
-                    Text(
-                        text = "Asset: ${release.apkName}" + (if (sizeMb != null) " ($sizeMb)" else ""),
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    Column(
+                        modifier = Modifier.padding(RssSpacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "WHAT'S NEW",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        whatsNewLines.forEach { bullet ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(
+                                    text = "•",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                    color = SwiftTheme.colors.success
+                                )
+                                Text(
+                                    text = bullet,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Text(
                     text = if (isAlreadyDownloaded) {
-                        "This update is already downloaded and verified. Tap Install Update below — no re-download needed."
+                        "Already downloaded and verified. Tap Install Update to upgrade in place while keeping all profiles and settings."
                     } else {
-                        "Downloads once in the background and saves ready for in-place install while keeping all your settings."
+                        "Downloads once in the background and installs cleanly over your current app without deleting your saved profiles or settings."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-
-                if (isAlreadyDownloaded) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Button(
-                        onClick = onInstallUpdate,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("install_cached_update_button")
-                    ) {
-                        Text("Install Update (Already Downloaded)")
-                    }
-                } else if (release.apkDownloadUrl != null) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Button(
-                        onClick = {
-                            onStartDownload(release)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("download_release_apk_button")
-                    ) {
-                        Text("Download Update (${sizeMb ?: "APK"})")
-                    }
-                }
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = {
-                    onOpenUrl(release.htmlUrl)
-                    onDismiss()
-                },
-                modifier = Modifier.testTag("open_release_page_button")
-            ) {
-                Text("View Release")
+            if (isAlreadyDownloaded) {
+                Button(
+                    onClick = onInstallUpdate,
+                    modifier = Modifier.testTag("install_cached_update_button")
+                ) {
+                    Text("Install Update")
+                }
+            } else if (release.apkDownloadUrl != null) {
+                Button(
+                    onClick = { onStartDownload(release) },
+                    modifier = Modifier.testTag("download_release_apk_button")
+                ) {
+                    Text(if (sizeMb != null) "Download ($sizeMb)" else "Download Update")
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("Close")
+                }
             }
         },
         dismissButton = {
@@ -284,7 +313,11 @@ fun DownloadDetailsDialog(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = release?.title ?: release?.tagName ?: "SwiftTunnel Update",
+                            text = if (release != null) {
+                                com.example.update.GitHubUpdateManager.sanitizeReleaseTitle(release.title, release.tagName)
+                            } else {
+                                "RSS SwiftTunnel Update"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1
                         )

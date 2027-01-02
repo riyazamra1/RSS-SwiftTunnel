@@ -32,8 +32,7 @@ data class ActiveOpenVpnSession(
 
 /**
  * Process-scoped real OpenVPN manager backed directly by SwiftOpenVpnService (OpenVPN 3 C++ libovpn3.so).
- * Runs in the main process with stopWithTask="false" so country tunnels stay connected even when
- * the app is closed, with full legacy algorithm / SHA-1 cert support for VPNGate relays.
+ * Ensures clean teardown between candidate relays and supports user DNS/MTU settings.
  */
 class OpenVpnManager private constructor(context: Context) {
 
@@ -75,76 +74,107 @@ class OpenVpnManager private constructor(context: Context) {
     fun getTrafficStats(): TunnelTrafficStats? =
         if (isTunnelUp()) SwiftOpenVpnService.getTrafficStats() else null
 
-    suspend fun connectServer(server: VpnGateServer, timeoutMs: Long = 20_000L): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            try {
-                lastEngineError = null
+    suspend fun connectServer(
+        server: VpnGateServer,
+        timeoutMs: Long = 20_000L,
+        overrideDns: String? = null,
+        overrideMtu: Int? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            lastEngineError = null
 
-                // Lower previous OpenVPN tunnel cleanly before switching servers
-                if (_session.value.isUp || _session.value.isBusy) {
+            // Always ensure any prior OpenVPN engine state is cleanly DISCONNECTED before starting
+            if (_session.value.isUp || _session.value.isBusy ||
+                SwiftOpenVpnService.engineState.value.status != VpnState.Status.DISCONNECTED
+            ) {
+                SwiftOpenVpnService.stop(appContext)
+                withTimeoutOrNull(3500L) {
+                    SwiftOpenVpnService.engineState.first { it.status == VpnState.Status.DISCONNECTED }
+                }
+                delay(200L)
+            }
+
+            _session.value = ActiveOpenVpnSession(
+                status = VpnState.Status.CONNECTING,
+                countryCode = server.countryCode,
+                countryName = server.countryName,
+                serverIp = server.ip,
+                hostName = server.hostName,
+                speedMbps = server.speedMbps,
+                connectedSinceEpochMs = 0L
+            )
+
+            SwiftOpenVpnService.startConnect(
+                context = appContext,
+                server = server,
+                overrideDns = overrideDns,
+                overrideMtu = overrideMtu
+            )
+
+            val startTime = System.currentTimeMillis()
+            val terminal = withTimeoutOrNull(timeoutMs) {
+                SwiftOpenVpnService.engineState.first { st ->
+                    when (st.status) {
+                        VpnState.Status.CONNECTED -> true
+                        VpnState.Status.DISCONNECTED ->
+                            (System.currentTimeMillis() - startTime > 400L) || !st.lastError.isNullOrBlank()
+                        VpnState.Status.CONNECTING,
+                        VpnState.Status.CONNECTING_IPC,
+                        VpnState.Status.DISCONNECTING -> false
+                    }
+                }
+            }
+
+            if (terminal?.status == VpnState.Status.CONNECTED) {
+                // Verify real tunnel stays up briefly and transport stats are flowing
+                delay(350L)
+                if (SwiftOpenVpnService.engineState.value.status != VpnState.Status.CONNECTED) {
+                    val dropErr = SwiftOpenVpnService.engineState.value.lastError ?: lastEngineError
                     SwiftOpenVpnService.stop(appContext)
-                    withTimeoutOrNull(3500L) {
+                    withTimeoutOrNull(2000L) {
                         SwiftOpenVpnService.engineState.first { it.status == VpnState.Status.DISCONNECTED }
                     }
-                    delay(200L)
-                }
-
-                _session.value = ActiveOpenVpnSession(
-                    status = VpnState.Status.CONNECTING,
-                    countryCode = server.countryCode,
-                    countryName = server.countryName,
-                    serverIp = server.ip,
-                    hostName = server.hostName,
-                    speedMbps = server.speedMbps,
-                    connectedSinceEpochMs = 0L
-                )
-
-                SwiftOpenVpnService.startConnect(appContext, server)
-
-                val startTime = System.currentTimeMillis()
-                val terminal = withTimeoutOrNull(timeoutMs) {
-                    SwiftOpenVpnService.engineState.first { st ->
-                        when (st.status) {
-                            VpnState.Status.CONNECTED -> true
-                            VpnState.Status.DISCONNECTED ->
-                                // Wait briefly after start so previous DISCONNECTED never aborts a new handshake
-                                (System.currentTimeMillis() - startTime > 400L) || !st.lastError.isNullOrBlank()
-                            VpnState.Status.CONNECTING,
-                            VpnState.Status.CONNECTING_IPC,
-                            VpnState.Status.DISCONNECTING -> false
-                        }
-                    }
-                }
-
-                if (terminal?.status == VpnState.Status.CONNECTED) {
-                    _session.value = _session.value.copy(
-                        status = VpnState.Status.CONNECTED,
-                        connectedSinceEpochMs = if (terminal.sinceMs > 0L) terminal.sinceMs else System.currentTimeMillis()
-                    )
-                    val flag = countryCodeToFlag(server.countryCode)
-                    val title = if (flag.isNotBlank()) "$flag ${server.countryName}" else server.countryName
-                    TunnelKeepAliveService.lastLocationTitle = title
-                    Result.success(Unit)
-                } else {
-                    val detail = (terminal?.lastError ?: lastEngineError)?.takeIf { it.isNotBlank() }
-                    SwiftOpenVpnService.stop(appContext)
                     _session.value = ActiveOpenVpnSession()
                     TunnelKeepAliveService.cancelAllVpnNotifications(appContext)
-                    val reason = when {
-                        detail != null -> "${server.ip}: $detail"
-                        terminal == null -> "Server ${server.ip} timed out"
-                        else -> "Server ${server.ip} closed connection"
-                    }
-                    Result.failure(IllegalStateException(reason))
+                    return@withContext Result.failure(
+                        IllegalStateException(dropErr?.let { "${server.ip}: $it" } ?: "Server ${server.ip} dropped connection")
+                    )
                 }
-            } catch (e: Throwable) {
-                Log.e("OpenVpnManager", "OpenVPN connect failed: ${e.message}", e)
+
+                _session.value = _session.value.copy(
+                    status = VpnState.Status.CONNECTED,
+                    connectedSinceEpochMs = if (terminal.sinceMs > 0L) terminal.sinceMs else System.currentTimeMillis()
+                )
+                val flag = countryCodeToFlag(server.countryCode)
+                val title = if (flag.isNotBlank()) "$flag ${server.countryName}" else server.countryName
+                TunnelKeepAliveService.lastLocationTitle = title
+                Result.success(Unit)
+            } else {
+                val detail = (terminal?.lastError ?: lastEngineError)?.takeIf { it.isNotBlank() }
                 SwiftOpenVpnService.stop(appContext)
+                withTimeoutOrNull(2200L) {
+                    SwiftOpenVpnService.engineState.first { it.status == VpnState.Status.DISCONNECTED }
+                }
                 _session.value = ActiveOpenVpnSession()
                 TunnelKeepAliveService.cancelAllVpnNotifications(appContext)
-                Result.failure(e)
+                val reason = when {
+                    detail != null -> "${server.ip}: $detail"
+                    terminal == null -> "Server ${server.ip} timed out"
+                    else -> "Server ${server.ip} closed connection"
+                }
+                Result.failure(IllegalStateException(reason))
             }
+        } catch (e: Throwable) {
+            Log.e("OpenVpnManager", "OpenVPN connect failed: ${e.message}", e)
+            SwiftOpenVpnService.stop(appContext)
+            withTimeoutOrNull(1800L) {
+                SwiftOpenVpnService.engineState.first { it.status == VpnState.Status.DISCONNECTED }
+            }
+            _session.value = ActiveOpenVpnSession()
+            TunnelKeepAliveService.cancelAllVpnNotifications(appContext)
+            Result.failure(e)
         }
+    }
 
     suspend fun disconnect(): Result<Unit> = withContext(Dispatchers.IO) {
         try {

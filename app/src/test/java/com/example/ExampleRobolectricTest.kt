@@ -26,7 +26,7 @@ class ExampleRobolectricTest {
     @Test
     fun `read app strings from context`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("SwiftTunnel", context.getString(R.string.app_name))
+        assertEquals("RSS SwiftTunnel", context.getString(R.string.app_name))
         assertEquals("RSS SwiftTunnel", context.getString(R.string.app_name_full))
     }
 

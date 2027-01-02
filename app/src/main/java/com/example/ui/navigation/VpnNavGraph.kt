@@ -68,7 +68,6 @@ import com.example.ui.screens.formatDataSize
 import com.example.ui.screens.formatDuration
 import com.example.ui.theme.SwiftTheme
 import com.example.update.GitHubReleaseInfo
-import com.example.update.GitHubUpdateManager
 import com.example.viewmodel.VpnUiState
 import kotlinx.coroutines.launch
 
@@ -455,10 +454,6 @@ fun VpnNavGraph(
             onInstallUpdate = {
                 onDismissUpdateDialog()
                 onInstallDownload()
-            },
-            onOpenUrl = { url ->
-                val ok = GitHubUpdateManager.openExternalUrl(context, url)
-                if (!ok) showMessage("Unable to open GitHub link on this device")
             },
             onSkipVersion = onSkipUpdateVersion,
             onDismiss = onDismissUpdateDialog
