@@ -78,7 +78,7 @@ private class SwiftOpenVpnNotificationFactory : VpnNotificationFactory {
             private fun buildSilentPlaceholder(): Notification {
                 TunnelKeepAliveService.ensureChannel(service)
                 return NotificationCompat.Builder(service, TunnelKeepAliveService.CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_vpn_notification)
+                    .setSmallIcon(R.drawable.ic_launcher_foreground)
                     .setContentTitle("SwiftTunnel")
                     .setContentText("Establishing tunnel...")
                     .setOngoing(false)
