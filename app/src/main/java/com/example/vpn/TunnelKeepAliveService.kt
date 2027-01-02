@@ -290,7 +290,7 @@ class TunnelKeepAliveService : Service() {
             }
 
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_vpn_notification)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
                 .setColor(BRAND_NOTIFICATION_COLOR)
                 .setContentTitle(title)
                 .setContentText(body)
