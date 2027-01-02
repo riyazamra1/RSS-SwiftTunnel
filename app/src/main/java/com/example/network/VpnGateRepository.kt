@@ -181,7 +181,7 @@ object VpnGateRepository {
         maxCandidates: Int = 5
     ): List<VpnGateServer> = withContext(Dispatchers.IO) {
         if (servers.isEmpty()) return@withContext emptyList()
-        val pool = servers.take(10)
+        val pool = servers.take(24)
         val probeResults = coroutineScope {
             pool.map { server ->
                 async {
@@ -288,7 +288,7 @@ object VpnGateRepository {
                     compareByDescending<VpnGateServer> { it.speedMbps }
                         .thenBy { it.pingMs ?: Int.MAX_VALUE }
                         .thenByDescending { it.score }
-                ).take(8)
+                ).take(24)
                 CountryLocationGroup(
                     countryCode = code,
                     countryName = ranked.first().countryName,
