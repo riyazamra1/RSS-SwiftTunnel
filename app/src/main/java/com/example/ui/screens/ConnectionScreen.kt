@@ -360,7 +360,7 @@ fun ConnectionScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Update",
+                                text = if (uiState.update.isUpdateDownloaded) "Install" else "Update",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = SwiftTheme.colors.success
                             )

@@ -59,42 +59,31 @@ object VpnGateRepository {
 
     fun loadCachedGroupsFromDisk(context: Context): List<CountryLocationGroup> {
         if (cachedGroups.isNotEmpty()) return cachedGroups
-        // 1. Try previously fetched live directory saved on device
+        // 1. Try recently fetched live directory saved on device (expire after 2h so dead relays from old installs never persist)
+        val maxCacheAgeMs = 2L * 60L * 60L * 1000L
         val diskGroups = runCatching {
             val file = File(context.filesDir, CACHE_FILE_NAME)
-            if (!file.exists() || file.length() < 100L) return@runCatching emptyList()
+            val isFresh = (System.currentTimeMillis() - file.lastModified()) in 0L..maxCacheAgeMs
+            if (!file.exists() || file.length() < 100L || !isFresh) return@runCatching emptyList()
             val rawCsv = file.readText(Charsets.UTF_8)
             groupAndRankServers(parseCsvToServers(rawCsv))
         }.getOrDefault(emptyList())
 
         // 2. Fall back to bundled real VPNGate snapshot so countries open in 0ms with zero spinner
-        val seedGroups = runCatching {
-            context.assets.open(SEED_ASSET_NAME).bufferedReader(Charsets.UTF_8).use { reader ->
-                groupAndRankServers(parseCsvToServers(reader.readText()))
-            }
-        }.getOrDefault(emptyList())
-
-        val combined = mergeGroupsPreferPrimary(primary = diskGroups, fallback = seedGroups)
-        if (combined.isNotEmpty()) {
-            cachedGroups = combined
+        val resolved = if (diskGroups.isNotEmpty()) {
+            diskGroups
+        } else {
+            runCatching {
+                context.assets.open(SEED_ASSET_NAME).bufferedReader(Charsets.UTF_8).use { reader ->
+                    groupAndRankServers(parseCsvToServers(reader.readText()))
+                }
+            }.getOrDefault(emptyList())
         }
-        return combined
-    }
 
-    private fun mergeGroupsPreferPrimary(
-        primary: List<CountryLocationGroup>,
-        fallback: List<CountryLocationGroup>
-    ): List<CountryLocationGroup> {
-        if (primary.isEmpty()) return fallback
-        if (fallback.isEmpty()) return primary
-        val map = LinkedHashMap<String, CountryLocationGroup>()
-        primary.forEach { map[it.countryCode] = it }
-        fallback.forEach { fb ->
-            if (!map.containsKey(fb.countryCode)) {
-                map[fb.countryCode] = fb
-            }
+        if (resolved.isNotEmpty()) {
+            cachedGroups = resolved
         }
-        return map.values.sortedByDescending { it.bestSpeedMbps }
+        return resolved
     }
 
     private fun saveCacheToDisk(context: Context?, rawCsv: String) {
@@ -106,82 +95,88 @@ object VpnGateRepository {
     }
 
     /**
-     * Races all live endpoints in parallel and returns immediately on the FIRST valid
-     * country directory received, cancelling the remaining downloads to save mobile data.
+     * Fetches live endpoints in parallel, taking the first valid directory immediately
+     * (plus a brief grace window to combine sibling live mirrors) while never re-injecting
+     * dead stale seed countries into the live directory.
      */
-    suspend fun fetchCountryGroups(context: Context? = null, allowCachedFallback: Boolean = true): Result<List<CountryLocationGroup>> =
+    suspend fun fetchCountryGroups(context: Context? = null): Result<List<CountryLocationGroup>> =
         withContext(Dispatchers.IO) {
             var lastError: Throwable? = null
+            val liveFeeds = java.util.Collections.synchronizedList(
+                mutableListOf<Pair<String, List<CountryLocationGroup>>>()
+            )
 
-            val winner = coroutineScope {
-                val resultDeferred = CompletableDeferred<Pair<String, List<CountryLocationGroup>>?>()
+            coroutineScope {
+                val firstWinner = CompletableDeferred<Unit>()
                 val remaining = AtomicInteger(fastEndpoints.size)
-                val supervisor = SupervisorJob()
 
                 val jobs = fastEndpoints.map { (url, isCdn) ->
-                    launch(supervisor) {
+                    launch {
                         val client = if (isCdn) cdnClient else directClient
                         val res = fetchRawCsvAndParse(url, client)
                         res.fold(
-                            onSuccess = { (raw, groups) ->
-                                if (resultDeferred.complete(raw to groups)) {
-                                    // Cancel slower endpoints as soon as first valid feed arrives
-                                    supervisor.cancel()
-                                }
+                            onSuccess = { pair ->
+                                liveFeeds.add(pair)
+                                firstWinner.complete(Unit)
                             },
                             onFailure = { err ->
                                 if (err !is CancellationException) {
                                     lastError = err
                                 }
-                                if (remaining.decrementAndGet() == 0) {
-                                    resultDeferred.complete(null)
-                                }
                             }
                         )
+                        if (remaining.decrementAndGet() == 0) {
+                            firstWinner.complete(Unit)
+                        }
                     }
                 }
 
                 try {
-                    resultDeferred.await()
+                    firstWinner.await()
+                    // Brief grace window so sibling live mirrors can enrich extra online countries
+                    if (liveFeeds.isNotEmpty() && remaining.get() > 0) {
+                        kotlinx.coroutines.withTimeoutOrNull(1200L) {
+                            while (remaining.get() > 0) {
+                                kotlinx.coroutines.delay(80L)
+                            }
+                        }
+                    }
                 } finally {
                     jobs.forEach { it.cancel() }
-                    supervisor.cancel()
                 }
             }
 
-            if (winner != null && winner.second.isNotEmpty()) {
-                val existing = if (cachedGroups.isNotEmpty()) {
-                    cachedGroups
-                } else if (context != null) {
-                    loadCachedGroupsFromDisk(context)
-                } else {
-                    emptyList()
-                }
-                val merged = mergeGroupsPreferPrimary(primary = winner.second, fallback = existing)
-                cachedGroups = merged
-                saveCacheToDisk(context, winner.first)
-                Result.success(merged)
-            } else if (allowCachedFallback && cachedGroups.isNotEmpty()) {
+            if (liveFeeds.isNotEmpty()) {
+                val combinedServers = liveFeeds
+                    .flatMap { (_, groups) -> groups.flatMap { it.servers } }
+                val liveGroups = groupAndRankServers(combinedServers)
+                val primaryRaw = liveFeeds.first().first
+                cachedGroups = liveGroups
+                saveCacheToDisk(context, primaryRaw)
+                Result.success(liveGroups)
+            } else if (cachedGroups.isNotEmpty()) {
                 Result.success(cachedGroups)
-            } else if (allowCachedFallback) {
-                val disk = if (context != null) loadCachedGroupsFromDisk(context) else emptyList()
-                if (disk.isNotEmpty()) Result.success(disk)
-                else Result.failure(lastError ?: IOException("Unable to reach live VPN server directory"))
             } else {
-                Result.failure(lastError ?: IOException("Unable to reach live VPN server directory; cached relays were not used"))
+                val disk = if (context != null) loadCachedGroupsFromDisk(context) else emptyList()
+                if (disk.isNotEmpty()) {
+                    Result.success(disk)
+                } else {
+                    Result.failure(lastError ?: IOException("Unable to reach server directory"))
+                }
             }
         }
 
     /**
-     * Probes TCP remotes in parallel to prioritize actually reachable relays over
-     * stale/dead high-speed entries from the feed. UDP relays are kept intact.
+     * Probes TCP remotes in parallel so dead/refused relays are skipped immediately.
+     * Returns emptyList() if all candidates are unreachable TCP relays so the UI
+     * never hangs 18+ seconds on a dead server.
      */
     suspend fun pickFastestReachableServers(
         servers: List<VpnGateServer>,
         maxCandidates: Int = 5
     ): List<VpnGateServer> = withContext(Dispatchers.IO) {
         if (servers.isEmpty()) return@withContext emptyList()
-        val pool = servers.take(24)
+        val pool = servers.take(12)
         val probeResults = coroutineScope {
             pool.map { server ->
                 async {
@@ -190,7 +185,7 @@ object VpnGateRepository {
                         line.trim().lowercase().startsWith("proto tcp")
                     }
                     val reachable = if (isTcp && endpoint != null) {
-                        measureTcpReachabilityMs(endpoint.first, endpoint.second, timeoutMs = 2200)
+                        measureTcpReachabilityMs(endpoint.first, endpoint.second, timeoutMs = 2600)
                     } else {
                         0
                     }
@@ -199,20 +194,19 @@ object VpnGateRepository {
             }.awaitAll()
         }
 
-        val reachableOnes = probeResults
-            .filter { it.second != null }
+        val reachableTcp = probeResults
+            .filter { it.third && it.second != null }
             .sortedWith(
-                compareBy<Triple<VpnGateServer, Int?, Boolean>> { if (it.third) 0 else 1 }
-                    .thenByDescending { it.first.speedMbps }
+                compareByDescending<Triple<VpnGateServer, Int?, Boolean>> { it.first.speedMbps }
                     .thenBy { it.second ?: Int.MAX_VALUE }
             )
             .map { it.first }
 
-        return@withContext if (reachableOnes.isNotEmpty()) {
-            reachableOnes.take(maxCandidates)
-        } else {
-            pool.take(maxCandidates)
-        }
+        val udpFallback = probeResults
+            .filter { !it.third }
+            .map { it.first }
+
+        return@withContext (reachableTcp + udpFallback).take(maxCandidates)
     }
 
     internal fun parseRemoteEndpoint(ovpn: String): Pair<String, Int>? {
@@ -288,7 +282,7 @@ object VpnGateRepository {
                     compareByDescending<VpnGateServer> { it.speedMbps }
                         .thenBy { it.pingMs ?: Int.MAX_VALUE }
                         .thenByDescending { it.score }
-                ).take(24)
+                ).take(8)
                 CountryLocationGroup(
                     countryCode = code,
                     countryName = ranked.first().countryName,

@@ -21,8 +21,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Typeface
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.SwiftTheme
 import kotlin.math.PI
@@ -288,6 +292,24 @@ fun ThroughputSparkline(
     }
 }
 
+private val GAUGE_SCALE_STOPS = listOf(0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0)
+
+internal fun speedMbpsToGaugeFraction(speedMbps: Double): Float {
+    if (speedMbps <= 0.0) return 0f
+    val maxStop = GAUGE_SCALE_STOPS.last()
+    if (speedMbps >= maxStop) return 1f
+    val segmentCount = (GAUGE_SCALE_STOPS.size - 1).toFloat()
+    for (i in 0 until GAUGE_SCALE_STOPS.lastIndex) {
+        val low = GAUGE_SCALE_STOPS[i]
+        val high = GAUGE_SCALE_STOPS[i + 1]
+        if (speedMbps <= high) {
+            val localT = ((speedMbps - low) / (high - low)).toFloat().coerceIn(0f, 1f)
+            return ((i + localT) / segmentCount).coerceIn(0f, 1f)
+        }
+    }
+    return 1f
+}
+
 @Composable
 fun RadialSpeedGauge(
     speedMbps: Double,
@@ -295,56 +317,87 @@ fun RadialSpeedGauge(
     isTesting: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val targetFraction = (speedMbps / maxMbps).toFloat().coerceIn(0f, 1f)
+    val targetFraction = if (maxMbps == 500.0) {
+        speedMbpsToGaugeFraction(speedMbps)
+    } else {
+        (speedMbps / maxMbps.coerceAtLeast(1.0)).toFloat().coerceIn(0f, 1f)
+    }
     val animatedFraction by animateFloatAsState(
         targetValue = targetFraction,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 190f),
-        label = "needleFraction"
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 120f),
+        label = "gaugeFraction"
     )
 
     val trackColor = MaterialTheme.colorScheme.outlineVariant
     val primaryColor = MaterialTheme.colorScheme.primary
     val secondaryColor = MaterialTheme.colorScheme.secondary
     val successColor = SwiftTheme.colors.success
-    val tickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-    val needleColor = if (isTesting) primaryColor else successColor
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val tickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+    val labelInactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+    val needleAccent = if (isTesting) primaryColor else successColor
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        val strokeW = 13.dp.toPx()
-        val diameter = minOf(size.width, size.height) - strokeW - 24.dp.toPx()
+        val strokeW = 14.dp.toPx()
+        val diameter = minOf(size.width, size.height) - strokeW - 22.dp.toPx()
         if (diameter <= 0f) return@Canvas
-        val topLeft = Offset((size.width - diameter) / 2f, (size.height - diameter) / 2f + 8.dp.toPx())
-        val arcSize = Size(diameter, diameter)
-        val center = Offset(topLeft.x + diameter / 2f, topLeft.y + diameter / 2f)
+        val center = Offset(size.width / 2f, size.height / 2f + 2.dp.toPx())
         val radius = diameter / 2f
+        val topLeft = Offset(center.x - radius, center.y - radius)
+        val arcSize = Size(diameter, diameter)
+
         val startAngle = 145f
         val totalSweep = 250f
 
-        // Analog dial ticks: major marks every 25%, minor marks between them.
-        for (i in 0..40) {
-            val fraction = i / 40f
-            val angle = (startAngle + totalSweep * fraction) * PI / 180.0
-            val major = i % 10 == 0
-            val outerR = radius + strokeW * 0.88f
-            val innerR = radius + if (major) strokeW * 0.20f else strokeW * 0.48f
-            val p1 = Offset(
-                center.x + (cos(angle) * innerR).toFloat(),
-                center.y + (sin(angle) * innerR).toFloat()
+        // Tick marks across the 7 scale segments (35 intervals)
+        val segments = GAUGE_SCALE_STOPS.size - 1
+        val subTicks = 5
+        val totalTicks = segments * subTicks
+        for (i in 0..totalTicks) {
+            val frac = i / totalTicks.toFloat()
+            val angleRad = ((startAngle + totalSweep * frac) * PI / 180.0)
+            val isMajor = i % subTicks == 0
+            val outerR = radius + strokeW * 0.65f
+            val innerR = if (isMajor) radius + strokeW * 0.16f else radius + strokeW * 0.38f
+            val startPt = Offset(
+                center.x + (cos(angleRad) * innerR).toFloat(),
+                center.y + (sin(angleRad) * innerR).toFloat()
             )
-            val p2 = Offset(
-                center.x + (cos(angle) * outerR).toFloat(),
-                center.y + (sin(angle) * outerR).toFloat()
+            val endPt = Offset(
+                center.x + (cos(angleRad) * outerR).toFloat(),
+                center.y + (sin(angleRad) * outerR).toFloat()
             )
             drawLine(
-                color = if (fraction <= animatedFraction) primaryColor else tickColor,
-                start = p1,
-                end = p2,
-                strokeWidth = if (major) 2.5.dp.toPx() else 1.15.dp.toPx(),
+                color = if (frac <= animatedFraction && animatedFraction > 0.005f) primaryColor else tickColor,
+                start = startPt,
+                end = endPt,
+                strokeWidth = if (isMajor) 2.2.dp.toPx() else 1.1.dp.toPx(),
                 cap = StrokeCap.Round
             )
         }
 
-        // Full speed scale track and subtle live-value arc.
+        // Numeric scale labels inside the dial so sub-100 Mbps speeds are clearly readable
+        val labelRadius = radius - strokeW * 1.45f
+        val textPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            textAlign = AndroidPaint.Align.CENTER
+            textSize = 10.5.dp.toPx()
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        }
+        GAUGE_SCALE_STOPS.forEachIndexed { idx, stopVal ->
+            val frac = idx / segments.toFloat()
+            val angleRad = ((startAngle + totalSweep * frac) * PI / 180.0)
+            val lx = center.x + (cos(angleRad) * labelRadius).toFloat()
+            val ly = center.y + (sin(angleRad) * labelRadius).toFloat() + (textPaint.textSize * 0.36f)
+            val labelText = stopVal.toInt().toString()
+            textPaint.color = if (frac <= animatedFraction + 0.005f && animatedFraction > 0.005f) {
+                primaryColor.toArgb()
+            } else {
+                labelInactiveColor.toArgb()
+            }
+            drawContext.canvas.nativeCanvas.drawText(labelText, lx, ly, textPaint)
+        }
+
+        // Background track
         drawArc(
             color = trackColor,
             startAngle = startAngle,
@@ -354,18 +407,33 @@ fun RadialSpeedGauge(
             size = arcSize,
             style = Stroke(width = strokeW, cap = StrokeCap.Round)
         )
-        if (animatedFraction > 0.002f) {
-            drawArc(
-                brush = Brush.sweepGradient(
-                    colorStops = arrayOf(
-                        0.0f to secondaryColor,
-                        0.48f to primaryColor,
-                        1.0f to successColor
-                    ),
-                    center = center
+
+        // Active sweep arc
+        val activeSweep = totalSweep * animatedFraction
+        if (activeSweep > 1f) {
+            val sweepBrush = Brush.sweepGradient(
+                colorStops = arrayOf(
+                    0.0f to secondaryColor,
+                    0.45f to primaryColor,
+                    0.85f to successColor,
+                    1.0f to successColor
                 ),
+                center = center
+            )
+            // Soft outer glow
+            drawArc(
+                color = needleAccent.copy(alpha = 0.22f),
                 startAngle = startAngle,
-                sweepAngle = totalSweep * animatedFraction,
+                sweepAngle = activeSweep,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = strokeW + 9.dp.toPx(), cap = StrokeCap.Round)
+            )
+            drawArc(
+                brush = sweepBrush,
+                startAngle = startAngle,
+                sweepAngle = activeSweep,
                 useCenter = false,
                 topLeft = topLeft,
                 size = arcSize,
@@ -373,32 +441,53 @@ fun RadialSpeedGauge(
             )
         }
 
-        // Physical-style needle with a counterweight and central pivot.
-        val needleAngle = (startAngle + totalSweep * animatedFraction) * PI / 180.0
-        val needleTip = Offset(
-            center.x + (cos(needleAngle) * radius * 0.78f).toFloat(),
-            center.y + (sin(needleAngle) * radius * 0.78f).toFloat()
+        // Real animated tapered speedometer needle + center pivot hub
+        val needleRad = ((startAngle + activeSweep) * PI / 180.0)
+        val perpRad = needleRad + PI / 2.0
+        val tipR = radius - strokeW * 0.55f
+        val tailR = 11.dp.toPx()
+        val halfBase = 3.6.dp.toPx()
+
+        val tipPt = Offset(
+            center.x + (cos(needleRad) * tipR).toFloat(),
+            center.y + (sin(needleRad) * tipR).toFloat()
         )
-        val tail = Offset(
-            center.x - (cos(needleAngle) * radius * 0.16f).toFloat(),
-            center.y - (sin(needleAngle) * radius * 0.16f).toFloat()
+        val leftPt = Offset(
+            center.x - (cos(needleRad) * tailR).toFloat() + (cos(perpRad) * halfBase).toFloat(),
+            center.y - (sin(needleRad) * tailR).toFloat() + (sin(perpRad) * halfBase).toFloat()
         )
+        val rightPt = Offset(
+            center.x - (cos(needleRad) * tailR).toFloat() - (cos(perpRad) * halfBase).toFloat(),
+            center.y - (sin(needleRad) * tailR).toFloat() - (sin(perpRad) * halfBase).toFloat()
+        )
+
+        val needlePath = Path().apply {
+            moveTo(tipPt.x, tipPt.y)
+            lineTo(leftPt.x, leftPt.y)
+            lineTo(rightPt.x, rightPt.y)
+            close()
+        }
+
         drawLine(
-            color = needleColor.copy(alpha = 0.20f),
+            color = needleAccent.copy(alpha = 0.35f),
             start = center,
-            end = needleTip,
-            strokeWidth = 8.dp.toPx(),
+            end = tipPt,
+            strokeWidth = 6.dp.toPx(),
             cap = StrokeCap.Round
         )
-        drawLine(
-            color = needleColor,
-            start = tail,
-            end = needleTip,
-            strokeWidth = 3.6.dp.toPx(),
-            cap = StrokeCap.Round
+        drawPath(
+            path = needlePath,
+            brush = Brush.linearGradient(
+                colors = listOf(Color.White, needleAccent),
+                start = tipPt,
+                end = center
+            )
         )
-        drawCircle(color = needleColor, radius = 7.dp.toPx(), center = center)
-        drawCircle(color = Color.White, radius = 3.dp.toPx(), center = center)
+
+        // Pivot hub
+        drawCircle(color = surfaceColor, radius = 9.dp.toPx(), center = center)
+        drawCircle(color = needleAccent, radius = 6.5.dp.toPx(), center = center)
+        drawCircle(color = Color.White, radius = 2.8.dp.toPx(), center = center)
     }
 }
 

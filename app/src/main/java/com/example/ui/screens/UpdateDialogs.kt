@@ -41,7 +41,9 @@ import java.util.Locale
 @Composable
 fun UpdateAvailableDialog(
     release: GitHubReleaseInfo,
+    isAlreadyDownloaded: Boolean = false,
     onStartDownload: (GitHubReleaseInfo) -> Unit,
+    onInstallUpdate: () -> Unit = {},
     onOpenUrl: (String) -> Unit,
     onSkipVersion: (String) -> Unit,
     onDismiss: () -> Unit
@@ -106,12 +108,26 @@ fun UpdateAvailableDialog(
                 }
 
                 Text(
-                    text = "Confirm to start background download in-app. Continues downloading if app is closed, and notifies when finished.",
+                    text = if (isAlreadyDownloaded) {
+                        "This update is already downloaded and verified. Tap Install Update below — no re-download needed."
+                    } else {
+                        "Downloads once in the background and saves ready for in-place install while keeping all your settings."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                if (release.apkDownloadUrl != null) {
+                if (isAlreadyDownloaded) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Button(
+                        onClick = onInstallUpdate,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("install_cached_update_button")
+                    ) {
+                        Text("Install Update (Already Downloaded)")
+                    }
+                } else if (release.apkDownloadUrl != null) {
                     Spacer(modifier = Modifier.height(2.dp))
                     Button(
                         onClick = {
@@ -121,7 +137,7 @@ fun UpdateAvailableDialog(
                             .fillMaxWidth()
                             .testTag("download_release_apk_button")
                     ) {
-                        Text("Auto Download In-App (${sizeMb ?: "APK"})")
+                        Text("Download Update (${sizeMb ?: "APK"})")
                     }
                 }
             }
@@ -324,9 +340,9 @@ fun DownloadDetailsDialog(
 
                 Text(
                     text = when {
-                        isDownloading -> "Download continues in background even if app is closed. Saved cleanly to your Downloads folder."
-                        hasError -> "Please retry the download. Make sure you have a stable connection and enough storage."
-                        else -> "Verified update ready. Tap Install Update to upgrade in place while keeping all your profiles, settings, and data."
+                        isDownloading -> "Download continues in background even if app is closed."
+                        hasError -> "Could not start or complete the update. Tap Retry below."
+                        else -> "Downloaded once & verified. Tap Install Update to upgrade in place while keeping all your profiles and settings."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -374,19 +390,11 @@ fun DownloadDetailsDialog(
                     }
                 }
                 else -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(
-                            onClick = onOpenDownloads,
-                            modifier = Modifier.testTag("open_downloads_button")
-                        ) {
-                            Text("Downloads")
-                        }
-                        TextButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.testTag("close_download_dialog_button")
-                        ) {
-                            Text("Later")
-                        }
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("close_download_dialog_button")
+                    ) {
+                        Text("Later")
                     }
                 }
             }

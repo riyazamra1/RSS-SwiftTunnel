@@ -126,19 +126,27 @@ fun SpeedTestScreen(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(220.dp)
+                    .height(248.dp)
                     .padding(top = RssSpacing.xs)
             ) {
                 RadialSpeedGauge(
                     speedMbps = speed.liveGaugeMbps,
                     maxMbps = 500.0,
                     isTesting = speed.isTesting,
-                    modifier = Modifier.size(216.dp)
+                    modifier = Modifier.size(236.dp)
                 )
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 10.dp)
+                ) {
                     Text(
                         text = String.format(Locale.US, "%.1f", speed.liveGaugeMbps),
-                        style = MaterialTheme.typography.displayMedium.copy(fontFamily = JetBrainsMonoFamily),
+                        style = MaterialTheme.typography.headlineLarge.copy(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold
+                        ),
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(

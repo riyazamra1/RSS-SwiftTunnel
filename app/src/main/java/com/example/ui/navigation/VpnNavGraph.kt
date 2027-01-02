@@ -450,7 +450,12 @@ fun VpnNavGraph(
     if (uiState.update.showUpdateDialog && pendingRelease != null) {
         UpdateAvailableDialog(
             release = pendingRelease,
+            isAlreadyDownloaded = uiState.update.isUpdateDownloaded,
             onStartDownload = onStartDownload,
+            onInstallUpdate = {
+                onDismissUpdateDialog()
+                onInstallDownload()
+            },
             onOpenUrl = { url ->
                 val ok = GitHubUpdateManager.openExternalUrl(context, url)
                 if (!ok) showMessage("Unable to open GitHub link on this device")

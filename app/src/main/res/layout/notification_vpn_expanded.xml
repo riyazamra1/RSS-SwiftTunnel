@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/notif_root"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
@@ -9,6 +10,7 @@
     android:paddingBottom="6dp">
 
     <LinearLayout
+        android:id="@+id/notif_content_area"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
@@ -20,7 +22,7 @@
             android:layout_height="48dp"
             android:contentDescription="@string/app_name"
             android:scaleType="fitCenter"
-            android:src="@mipmap/ic_launcher_round" />
+            android:src="@drawable/swifttunnel_icon_white_1798808558445" />
 
         <LinearLayout
             android:layout_width="0dp"

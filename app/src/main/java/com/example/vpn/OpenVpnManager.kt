@@ -4,14 +4,11 @@ import android.content.Context
 import android.util.Log
 import com.example.model.VpnGateServer
 import com.example.model.countryCodeToFlag
-import com.tim.basevpn.vpn.api.VpnClientApiFactory
-import com.tim.basevpn.vpn.api.VpnClientApiHandle
-import com.tim.basevpn.vpn.api.VpnConfig
 import com.tim.basevpn.vpn.api.VpnState
-import com.tim.openvpn.OpenVpnProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,74 +31,62 @@ data class ActiveOpenVpnSession(
 }
 
 /**
- * Process-scoped real OpenVPN engine backed by io.github.tim06:vpnprotocols-openvpn (OpenVPN 3 C++).
- * Runs in :openvpn service process with stopWithTask="false" so country tunnels stay connected
- * even when the user closes or swipes the app away.
+ * Process-scoped real OpenVPN manager backed directly by SwiftOpenVpnService (OpenVPN 3 C++ libovpn3.so).
+ * Runs in the main process with stopWithTask="false" so country tunnels stay connected even when
+ * the app is closed, with full legacy algorithm / SHA-1 cert support for VPNGate relays.
  */
 class OpenVpnManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Volatile
-    private var apiHandle: VpnClientApiHandle? = null
-
     private val _session = MutableStateFlow(ActiveOpenVpnSession())
     val session: StateFlow<ActiveOpenVpnSession> = _session.asStateFlow()
 
-    @Synchronized
-    private fun ensureHandle(): VpnClientApiHandle? {
-        apiHandle?.let { return it }
-        val created = runCatching {
-            VpnClientApiFactory.createAppScoped(appContext, OpenVpnProtocol.descriptor)
-        }.onFailure {
-            Log.e("OpenVpnManager", "Failed to create OpenVPN IPC handle: ${it.message}", it)
-        }.getOrNull()
-
-        if (created != null) {
-            apiHandle = created
-            scope.launch {
-                runCatching {
-                    created.api.observeState().collect { state ->
-                        val cur = _session.value
-                        val since = when {
-                            state.status == VpnState.Status.CONNECTED && state.sinceMs > 0L -> state.sinceMs
-                            state.status == VpnState.Status.CONNECTED && cur.connectedSinceEpochMs > 0L -> cur.connectedSinceEpochMs
-                            state.status == VpnState.Status.CONNECTED -> System.currentTimeMillis()
-                            state.status == VpnState.Status.DISCONNECTED -> 0L
-                            else -> cur.connectedSinceEpochMs
-                        }
-                        _session.value = cur.copy(
-                            status = state.status,
-                            connectedSinceEpochMs = since
-                        )
-                        if (state.status == VpnState.Status.DISCONNECTED &&
-                            !RealWireGuardManager.getInstance(appContext).isTunnelUp()
-                        ) {
-                            TunnelKeepAliveService.stop(appContext)
-                        }
-                    }
+    init {
+        scope.launch {
+            SwiftOpenVpnService.engineState.collect { st ->
+                val cur = _session.value
+                val since = when {
+                    st.status == VpnState.Status.CONNECTED && st.sinceMs > 0L -> st.sinceMs
+                    st.status == VpnState.Status.CONNECTED && cur.connectedSinceEpochMs > 0L -> cur.connectedSinceEpochMs
+                    st.status == VpnState.Status.CONNECTED -> System.currentTimeMillis()
+                    st.status == VpnState.Status.DISCONNECTED -> 0L
+                    else -> cur.connectedSinceEpochMs
+                }
+                _session.value = cur.copy(
+                    status = st.status,
+                    connectedSinceEpochMs = since
+                )
+                if (!st.lastError.isNullOrBlank()) {
+                    lastEngineError = st.lastError
+                }
+                if (st.status == VpnState.Status.DISCONNECTED &&
+                    !RealWireGuardManager.getInstance(appContext).isTunnelUp()
+                ) {
+                    TunnelKeepAliveService.cancelAllVpnNotifications(appContext)
                 }
             }
         }
-        return created
     }
 
     fun isTunnelUp(): Boolean = _session.value.isUp
 
-    suspend fun connectServer(server: VpnGateServer, timeoutMs: Long = 18_000L): Result<Unit> =
+    fun getTrafficStats(): TunnelTrafficStats? =
+        if (isTunnelUp()) SwiftOpenVpnService.getTrafficStats() else null
+
+    suspend fun connectServer(server: VpnGateServer, timeoutMs: Long = 20_000L): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
                 lastEngineError = null
-                val handle = ensureHandle()
-                    ?: return@withContext Result.failure(IllegalStateException("OpenVPN engine unavailable on this device"))
 
-                // Clear previous OpenVPN session cleanly before switching country servers
+                // Lower previous OpenVPN tunnel cleanly before switching servers
                 if (_session.value.isUp || _session.value.isBusy) {
-                    runCatching { handle.api.disconnect("switch_country") }
-                    withTimeoutOrNull(3500) {
-                        handle.api.observeState().first { it.status == VpnState.Status.DISCONNECTED }
+                    SwiftOpenVpnService.stop(appContext)
+                    withTimeoutOrNull(3500L) {
+                        SwiftOpenVpnService.engineState.first { it.status == VpnState.Status.DISCONNECTED }
                     }
+                    delay(200L)
                 }
 
                 _session.value = ActiveOpenVpnSession(
@@ -114,24 +99,18 @@ class OpenVpnManager private constructor(context: Context) {
                     connectedSinceEpochMs = 0L
                 )
 
-                handle.api.connect(VpnConfig(server.ovpnConfig), "user_country_select")
+                SwiftOpenVpnService.startConnect(appContext, server)
 
                 val startTime = System.currentTimeMillis()
-                var sawConnecting = false
                 val terminal = withTimeoutOrNull(timeoutMs) {
-                    handle.api.observeState().first { st ->
+                    SwiftOpenVpnService.engineState.first { st ->
                         when (st.status) {
-                            VpnState.Status.CONNECTING_IPC,
-                            VpnState.Status.CONNECTING -> {
-                                sawConnecting = true
-                                false
-                            }
                             VpnState.Status.CONNECTED -> true
-                            VpnState.Status.DISCONNECTED -> {
-                                // Ignore initial stale DISCONNECTED state before handshake starts.
-                                (sawConnecting && System.currentTimeMillis() - startTime > 1200L) ||
-                                    (System.currentTimeMillis() - startTime > 6000L)
-                            }
+                            VpnState.Status.DISCONNECTED ->
+                                // Wait briefly after start so previous DISCONNECTED never aborts a new handshake
+                                (System.currentTimeMillis() - startTime > 400L) || !st.lastError.isNullOrBlank()
+                            VpnState.Status.CONNECTING,
+                            VpnState.Status.CONNECTING_IPC,
                             VpnState.Status.DISCONNECTING -> false
                         }
                     }
@@ -144,38 +123,34 @@ class OpenVpnManager private constructor(context: Context) {
                     )
                     val flag = countryCodeToFlag(server.countryCode)
                     val title = if (flag.isNotBlank()) "$flag ${server.countryName}" else server.countryName
-                    TunnelKeepAliveService.start(appContext, title, "↓ 0.0 Mbps  ↑ 0.0 Mbps")
+                    TunnelKeepAliveService.lastLocationTitle = title
                     Result.success(Unit)
                 } else {
-                    runCatching { handle.api.disconnect("handshake_timeout") }
+                    val detail = (terminal?.lastError ?: lastEngineError)?.takeIf { it.isNotBlank() }
+                    SwiftOpenVpnService.stop(appContext)
                     _session.value = ActiveOpenVpnSession()
-                    TunnelKeepAliveService.stop(appContext)
-                    val detail = lastEngineError?.takeIf { it.isNotBlank() }
+                    TunnelKeepAliveService.cancelAllVpnNotifications(appContext)
                     val reason = when {
-                        detail != null -> "Server ${server.ip}: $detail"
+                        detail != null -> "${server.ip}: $detail"
                         terminal == null -> "Server ${server.ip} timed out"
-                        else -> "Server ${server.ip} refused or closed connection"
+                        else -> "Server ${server.ip} closed connection"
                     }
                     Result.failure(IllegalStateException(reason))
                 }
             } catch (e: Throwable) {
                 Log.e("OpenVpnManager", "OpenVPN connect failed: ${e.message}", e)
+                SwiftOpenVpnService.stop(appContext)
                 _session.value = ActiveOpenVpnSession()
-                TunnelKeepAliveService.stop(appContext)
+                TunnelKeepAliveService.cancelAllVpnNotifications(appContext)
                 Result.failure(e)
             }
         }
 
     suspend fun disconnect(): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            val handle = apiHandle ?: run {
-                _session.value = ActiveOpenVpnSession()
-                TunnelKeepAliveService.stop(appContext)
-                return@withContext Result.success(Unit)
-            }
-            runCatching { handle.api.disconnect("user_disconnect") }
-            withTimeoutOrNull(3000) {
-                handle.api.observeState().first { it.status == VpnState.Status.DISCONNECTED }
+            SwiftOpenVpnService.stop(appContext)
+            withTimeoutOrNull(3000L) {
+                SwiftOpenVpnService.engineState.first { it.status == VpnState.Status.DISCONNECTED }
             }
             _session.value = ActiveOpenVpnSession()
             if (!RealWireGuardManager.getInstance(appContext).isTunnelUp()) {

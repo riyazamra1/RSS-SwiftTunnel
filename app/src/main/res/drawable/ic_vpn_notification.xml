@@ -4,9 +4,10 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Monochrome shield with lightning cutout for Android status bar & notification icons -->
+    <!-- Circular badge with shield cutout + bold lightning bolt matching the SwiftTunnel app icon -->
     <path
         android:fillColor="#FFFFFFFF"
         android:fillType="evenOdd"
-        android:pathData="M12,2L4,5.5V11.2C4,16.4 7.4,21.2 12,22.5C16.6,21.2 20,16.4 20,11.2V5.5L12,2ZM13.3,6.2L11.7,11H15.2L10.3,18.2L11.8,12.8H8.6L13.3,6.2Z" />
+        android:pathData="M12,1.4A10.6,10.6 0 1,0 12,22.6A10.6,10.6 0 1,0 12,1.4ZM12,4.1L18.1,6.5V11.4C18.1,15.5 15.6,18.9 12,20.2C8.4,18.9 5.9,15.5 5.9,11.4V6.5L12,4.1ZM14.6,6.1L9.2,13.1H12.0L9.8,18.4L15.4,11.3H12.5L14.6,6.1Z" />
 </vector>
+

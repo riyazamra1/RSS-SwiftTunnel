@@ -195,24 +195,44 @@ class TunnelKeepAliveService : Service() {
         private fun getLargeIconBitmap(context: Context): Bitmap? {
             cachedLargeIcon?.let { if (!it.isRecycled) return it }
             val raw = runCatching {
-                BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher_round)
+                BitmapFactory.decodeResource(context.resources, R.drawable.swifttunnel_icon_white_1798808558445)
+                    ?: BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher_round)
                     ?: BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
             }.getOrNull() ?: return null
 
-            // Render crisp circular large icon with white background so it looks sharp on every OEM shade
-            val size = raw.width.coerceAtMost(raw.height).coerceAtLeast(1)
+            // Render crisp white circular badge around the shield+lightning icon so notification matches launcher icon
+            val size = raw.width.coerceAtMost(raw.height).coerceIn(128, 256)
             val output = runCatching {
                 val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bmp)
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG)
                 val r = size / 2f
                 canvas.drawARGB(0, 0, 0, 0)
-                paint.color = 0xFFFFFFFF.toInt()
-                canvas.drawCircle(r, r, r, paint)
-                paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+
+                val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = 0xFFFDFFFE.toInt()
+                    style = Paint.Style.FILL
+                }
+                canvas.drawCircle(r, r, r - 1f, circlePaint)
+
+                // Clip icon inside circle with balanced margin
+                val maskPath = android.graphics.Path().apply {
+                    addCircle(r, r, r - 2f, android.graphics.Path.Direction.CW)
+                }
+                canvas.save()
+                canvas.clipPath(maskPath)
+                val inset = (size * 0.06f).toInt()
                 val srcRect = Rect(0, 0, raw.width, raw.height)
-                val dstRect = Rect(0, 0, size, size)
-                canvas.drawBitmap(raw, srcRect, dstRect, paint)
+                val dstRect = Rect(inset, inset, size - inset, size - inset)
+                val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                canvas.drawBitmap(raw, srcRect, dstRect, bmpPaint)
+                canvas.restore()
+
+                val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = 0x220077FF
+                    style = Paint.Style.STROKE
+                    strokeWidth = (size * 0.025f).coerceAtLeast(2f)
+                }
+                canvas.drawCircle(r, r, r - borderPaint.strokeWidth, borderPaint)
                 bmp
             }.getOrNull() ?: raw
             cachedLargeIcon = output
@@ -221,11 +241,15 @@ class TunnelKeepAliveService : Service() {
 
         fun buildOpenAppPendingIntent(context: Context): PendingIntent {
             val openIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
             return PendingIntent.getActivity(
                 context,
-                0,
+                100,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -273,8 +297,10 @@ class TunnelKeepAliveService : Service() {
                 if (appBitmap != null) {
                     setImageViewBitmap(R.id.notif_color_icon, appBitmap)
                 } else {
-                    setImageViewResource(R.id.notif_color_icon, R.mipmap.ic_launcher_round)
+                    setImageViewResource(R.id.notif_color_icon, R.drawable.swifttunnel_icon_white_1798808558445)
                 }
+                setOnClickPendingIntent(R.id.notif_root, openPending)
+                setOnClickPendingIntent(R.id.notif_content_area, openPending)
                 setOnClickPendingIntent(R.id.notif_disconnect_btn, disconnectPending)
             }
 
@@ -284,8 +310,10 @@ class TunnelKeepAliveService : Service() {
                 if (appBitmap != null) {
                     setImageViewBitmap(R.id.notif_color_icon, appBitmap)
                 } else {
-                    setImageViewResource(R.id.notif_color_icon, R.mipmap.ic_launcher_round)
+                    setImageViewResource(R.id.notif_color_icon, R.drawable.swifttunnel_icon_white_1798808558445)
                 }
+                setOnClickPendingIntent(R.id.notif_root, openPending)
+                setOnClickPendingIntent(R.id.notif_content_area, openPending)
                 setOnClickPendingIntent(R.id.notif_disconnect_btn, disconnectPending)
             }
 

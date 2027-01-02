@@ -392,11 +392,16 @@ fun SettingsScreen(
             if (uiState.update.availableRelease != null) {
                 item {
                     val rel = uiState.update.availableRelease
+                    val downloaded = uiState.update.isUpdateDownloaded
                     RssActionRow(
                         icon = Icons.Outlined.CloudDownload,
-                        title = "Update Available: ${rel.tagName}",
-                        subtitle = "${rel.title} • Tap to view changelog & open release",
-                        badge = "NEW",
+                        title = if (downloaded) "Ready to Install: ${rel.tagName}" else "Update Available: ${rel.tagName}",
+                        subtitle = if (downloaded) {
+                            "${rel.title} • Already downloaded — tap to install"
+                        } else {
+                            "${rel.title} • Tap to download & install"
+                        },
+                        badge = if (downloaded) "INSTALL" else "NEW",
                         tone = RssTone.SUCCESS,
                         onClick = onOpenUpdateDialog,
                         testTag = "update_available_card"

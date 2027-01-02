@@ -224,4 +224,71 @@ object GitHubUpdateManager {
             true
         }.getOrDefault(false)
     }
+
+    fun safeApkFileName(tagName: String): String {
+        val safeTag = tagName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
+        return "SwiftTunnel-$safeTag.apk"
+    }
+
+    fun getAppUpdateDownloadsDir(context: Context): java.io.File? =
+        context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+
+    fun isValidApkFile(
+        context: Context,
+        file: java.io.File,
+        expectedSizeBytes: Long = 0L
+    ): Boolean = runCatching {
+        if (!file.exists() || !file.isFile || !file.canRead()) return@runCatching false
+        val len = file.length()
+        if (len < 100_000L) return@runCatching false
+        if (expectedSizeBytes > 0L && len != expectedSizeBytes) return@runCatching false
+
+        val zipOk = runCatching {
+            java.util.zip.ZipFile(file).use { zip ->
+                zip.getEntry("AndroidManifest.xml") != null &&
+                    zip.getEntry("resources.arsc") != null &&
+                    zip.getEntry("classes.dex") != null
+            }
+        }.getOrDefault(false)
+        if (!zipOk) return@runCatching false
+
+        val archiveInfo = runCatching {
+            context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+        }.getOrNull()
+        if (archiveInfo != null && archiveInfo.packageName != context.packageName) {
+            return@runCatching false
+        }
+        true
+    }.getOrDefault(false)
+
+    fun findCachedValidApk(context: Context, release: GitHubReleaseInfo): java.io.File? {
+        val fileName = safeApkFileName(release.tagName)
+        val candidates = buildList {
+            getAppUpdateDownloadsDir(context)?.let { add(java.io.File(it, fileName)) }
+            runCatching {
+                add(
+                    java.io.File(
+                        android.os.Environment.getExternalStoragePublicDirectory(
+                            android.os.Environment.DIRECTORY_DOWNLOADS
+                        ),
+                        fileName
+                    )
+                )
+            }
+        }
+        return candidates.firstOrNull { isValidApkFile(context, it, release.apkSizeBytes) }
+    }
+
+    fun pruneOtherUpdateApks(context: Context, keepFileName: String) {
+        val dir = getAppUpdateDownloadsDir(context) ?: return
+        dir.listFiles()?.forEach { file ->
+            if (file.isFile &&
+                file.name.startsWith("SwiftTunnel-") &&
+                file.name.endsWith(".apk", ignoreCase = true) &&
+                file.name != keepFileName
+            ) {
+                runCatching { file.delete() }
+            }
+        }
+    }
 }

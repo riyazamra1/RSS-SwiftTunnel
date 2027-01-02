@@ -82,6 +82,7 @@ data class UpdateUiState(
     val availableRelease: GitHubReleaseInfo? = null,
     val showUpdateDialog: Boolean = false,
     val isDownloading: Boolean = false,
+    val isUpdateDownloaded: Boolean = false,
     val downloadId: Long = -1L,
     val downloadProgress: Float = 0f,
     val downloadedBytes: Long = 0L,
@@ -564,13 +565,28 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val res = VpnGateRepository.fetchCountryGroups(getApplication())
             res.fold(
                 onSuccess = { groups ->
+                    var replacedOfflineCountry: String? = null
                     _uiState.update { st ->
+                        val nextSelected = if (
+                            st.connectionState == ConnectionState.DISCONNECTED &&
+                            st.selectedCountryCode.isNotBlank() &&
+                            groups.isNotEmpty() &&
+                            groups.none { it.countryCode == st.selectedCountryCode }
+                        ) {
+                            groups.first().countryCode.also { replacedOfflineCountry = it }
+                        } else {
+                            st.selectedCountryCode
+                        }
                         st.copy(
                             countryGroups = groups,
+                            selectedCountryCode = nextSelected,
                             isLoadingCountries = false,
                             countryLoadError = null,
                             statusBannerMessage = if (manual) "Loaded ${groups.size} countries (max-speed ranked)" else st.statusBannerMessage
                         )
+                    }
+                    replacedOfflineCountry?.let { newCode ->
+                        viewModelScope.launch { repo.setSelectedCountryCode(newCode) }
                     }
                 },
                 onFailure = { err ->
@@ -804,31 +820,29 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         // Ensure WireGuard is lowered so Android routes cleanly through OpenVPN
         runCatching { wireGuard.disconnect() }
 
-        // Always fetch a fresh live directory before connecting. Never try cached VPNGate
-        // relays here: cached entries can be expired and cause every country to fail.
-        _uiState.update {
-            it.copy(
-                connectionState = ConnectionState.CONNECTING,
-                connectionError = null,
-                connectionPhase = "Refreshing live $countryCode relays...",
-                handshakeProgress = 0.18f
-            )
-        }
-        val freshDirectory = VpnGateRepository.fetchCountryGroups(
-            context = getApplication(),
-            allowCachedFallback = false
-        )
-        val resolvedGroup = freshDirectory.getOrNull()
-            ?.also { freshGroups ->
-                _uiState.update { it.copy(countryGroups = freshGroups) }
+        var group = _uiState.value.countryGroups.firstOrNull { it.countryCode == countryCode }
+        if (group == null) {
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.CONNECTING,
+                    connectionError = null,
+                    connectionPhase = "Fetching fastest servers for $countryCode...",
+                    handshakeProgress = 0.2f
+                )
             }
-            ?.firstOrNull { it.countryCode == countryCode }
+            val fetched = VpnGateRepository.fetchCountryGroups(getApplication())
+            fetched.onSuccess { list ->
+                _uiState.update { it.copy(countryGroups = list) }
+                group = list.firstOrNull { it.countryCode == countryCode }
+            }
+        }
+
+        val resolvedGroup = group
         if (resolvedGroup == null || resolvedGroup.servers.isEmpty()) {
             _uiState.update {
                 it.copy(
                     connectionState = ConnectionState.DISCONNECTED,
-                    connectionError = freshDirectory.exceptionOrNull()?.message?.let { "Could not refresh live VPN relays: $it" }
-                        ?: "No live relays are currently advertised for $countryCode. Refresh the country list or try again later.",
+                    connectionError = "No active relays found for $countryCode right now. Refresh or pick another country.",
                     connectionPhase = "Country unavailable",
                     handshakeProgress = 0f
                 )
@@ -845,7 +859,19 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 handshakeProgress = 0.2f
             )
         }
-        val candidates = VpnGateRepository.pickFastestReachableServers(resolvedGroup.servers, maxCandidates = 8)
+        val candidates = VpnGateRepository.pickFastestReachableServers(resolvedGroup.servers, maxCandidates = 5)
+        if (candidates.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.DISCONNECTED,
+                    connectionError = "${resolvedGroup.countryName} relays are offline right now. Refreshing live countries — please pick another country.",
+                    connectionPhase = "Country offline",
+                    handshakeProgress = 0f
+                )
+            }
+            refreshCountries(manual = false)
+            return
+        }
         var lastError = "Connection failed"
         var connectedServer: com.example.model.VpnGateServer? = null
 
@@ -1096,6 +1122,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
                 val wgStats = if (wireGuard.isTunnelUp()) wireGuard.getTrafficStats() else null
                 val ovpnUp = wgStats == null && openVpn.isTunnelUp()
+                val ovpnStats = if (ovpnUp) openVpn.getTrafficStats() else null
                 val dlMbps: Double
                 val ulMbps: Double
                 val sourceLabel: String
@@ -1117,6 +1144,22 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     ulMbps = ((dTx * 8.0) / elapsedSec) / 1_000_000.0
                     sessionMbOverride = (wgStats.rxBytes + wgStats.txBytes) / 1_000_000.0
                     sourceLabel = "WIREGUARD TUNNEL"
+                } else if (ovpnUp && ovpnStats != null) {
+                    wasWgUp = false
+                    if (!wasOvpnUp) {
+                        lastWgRx = ovpnStats.rxBytes
+                        lastWgTx = ovpnStats.txBytes
+                        wasOvpnUp = true
+                    }
+                    val dRx = (ovpnStats.rxBytes - lastWgRx).coerceAtLeast(0L)
+                    val dTx = (ovpnStats.txBytes - lastWgTx).coerceAtLeast(0L)
+                    lastWgRx = ovpnStats.rxBytes
+                    lastWgTx = ovpnStats.txBytes
+                    dlMbps = ((dRx * 8.0) / elapsedSec) / 1_000_000.0
+                    ulMbps = ((dTx * 8.0) / elapsedSec) / 1_000_000.0
+                    sessionMbOverride = (ovpnStats.rxBytes + ovpnStats.txBytes) / 1_000_000.0
+                    val code = _uiState.value.selectedCountryCode.ifBlank { "VPN" }
+                    sourceLabel = "OPENVPN ($code)"
                 } else {
                     wasWgUp = false
                     val curRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
@@ -1480,19 +1523,80 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
             when (res) {
                 is UpdateCheckResult.UpdateAvailable -> {
+                    val context = getApplication<Application>()
+                    val cachedApk = withContext(Dispatchers.IO) {
+                        GitHubUpdateManager.findCachedValidApk(context, res.release)
+                    }
+                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? android.app.DownloadManager
+                    val activeDownloadId = if (cachedApk == null && dm != null && !_uiState.value.update.isDownloading) {
+                        withContext(Dispatchers.IO) { findActiveDownloadId(dm, res.release) }
+                    } else null
+
                     val skipped = _uiState.value.update.skippedTag == res.release.tagName
                     val shouldShowDialog = manual || !skipped
-                    _uiState.update { st ->
-                        st.copy(
-                            statusBannerMessage = if (manual) "Update ${res.release.tagName} available!" else st.statusBannerMessage,
-                            update = st.update.copy(
-                                isChecking = false,
-                                lastCheckedLabel = checkedAt,
-                                availableRelease = res.release,
-                                statusMessage = "Update ${res.release.tagName} available",
-                                showUpdateDialog = shouldShowDialog
+                    if (cachedApk != null) {
+                        val fileLen = cachedApk.length()
+                        _uiState.update { st ->
+                            st.copy(
+                                statusBannerMessage = if (manual) {
+                                    "Update ${res.release.tagName} already downloaded — tap Install Update"
+                                } else st.statusBannerMessage,
+                                update = st.update.copy(
+                                    isChecking = false,
+                                    lastCheckedLabel = checkedAt,
+                                    availableRelease = res.release,
+                                    isDownloading = false,
+                                    isUpdateDownloaded = true,
+                                    downloadProgress = 1f,
+                                    downloadedBytes = fileLen,
+                                    totalBytes = fileLen,
+                                    downloadFilePath = cachedApk.absolutePath,
+                                    downloadErrorMessage = null,
+                                    statusMessage = "Downloaded — ready to install (${res.release.tagName})",
+                                    showUpdateDialog = false,
+                                    showDownloadDetailsDialog = shouldShowDialog
+                                )
                             )
-                        )
+                        }
+                    } else if (activeDownloadId != null && dm != null) {
+                        val fileName = GitHubUpdateManager.safeApkFileName(res.release.tagName)
+                        val targetPath = java.io.File(
+                            GitHubUpdateManager.getAppUpdateDownloadsDir(context)
+                                ?: context.filesDir,
+                            fileName
+                        ).absolutePath
+                        _uiState.update { st ->
+                            st.copy(
+                                update = st.update.copy(
+                                    isChecking = false,
+                                    lastCheckedLabel = checkedAt,
+                                    availableRelease = res.release,
+                                    isDownloading = true,
+                                    isUpdateDownloaded = false,
+                                    downloadId = activeDownloadId,
+                                    downloadFilePath = targetPath,
+                                    downloadErrorMessage = null,
+                                    statusMessage = "Downloading update ${res.release.tagName}...",
+                                    showUpdateDialog = false,
+                                    showDownloadDetailsDialog = manual
+                                )
+                            )
+                        }
+                        startDownloadPollLoop(dm, activeDownloadId, targetPath)
+                    } else {
+                        _uiState.update { st ->
+                            st.copy(
+                                statusBannerMessage = if (manual) "Update ${res.release.tagName} available!" else st.statusBannerMessage,
+                                update = st.update.copy(
+                                    isChecking = false,
+                                    lastCheckedLabel = checkedAt,
+                                    availableRelease = res.release,
+                                    isUpdateDownloaded = false,
+                                    statusMessage = "Update ${res.release.tagName} available",
+                                    showUpdateDialog = shouldShowDialog
+                                )
+                            )
+                        }
                     }
                 }
                 is UpdateCheckResult.UpToDate -> {
@@ -1503,6 +1607,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                                 isChecking = false,
                                 lastCheckedLabel = checkedAt,
                                 availableRelease = null,
+                                isUpdateDownloaded = false,
                                 statusMessage = "Up to date (${res.latestTag})",
                                 showUpdateDialog = false
                             )
@@ -1526,8 +1631,46 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openUpdateDialog() {
-        if (_uiState.value.update.availableRelease != null) {
-            _uiState.update { it.copy(update = it.update.copy(showUpdateDialog = true)) }
+        val cur = _uiState.value.update
+        val release = cur.availableRelease ?: return
+        if (cur.isDownloading) {
+            _uiState.update {
+                it.copy(update = it.update.copy(showUpdateDialog = false, showDownloadDetailsDialog = true))
+            }
+            return
+        }
+        viewModelScope.launch {
+            val context = getApplication<Application>()
+            val cached = withContext(Dispatchers.IO) {
+                GitHubUpdateManager.findCachedValidApk(context, release)
+            }
+            if (cached != null) {
+                val fileLen = cached.length()
+                _uiState.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            isUpdateDownloaded = true,
+                            downloadProgress = 1f,
+                            downloadedBytes = fileLen,
+                            totalBytes = fileLen,
+                            downloadFilePath = cached.absolutePath,
+                            downloadErrorMessage = null,
+                            statusMessage = "Downloaded — ready to install",
+                            showUpdateDialog = false,
+                            showDownloadDetailsDialog = true
+                        )
+                    )
+                }
+            } else {
+                _uiState.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            isUpdateDownloaded = false,
+                            showUpdateDialog = true
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -1551,7 +1694,49 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         disconnect()
     }
 
+    private fun findActiveDownloadId(
+        downloadManager: android.app.DownloadManager,
+        release: GitHubReleaseInfo
+    ): Long? {
+        val url = release.apkDownloadUrl ?: return null
+        val expectedTitle = "SwiftTunnel ${release.tagName}"
+        val query = android.app.DownloadManager.Query().setFilterByStatus(
+            android.app.DownloadManager.STATUS_PENDING or
+                android.app.DownloadManager.STATUS_RUNNING or
+                android.app.DownloadManager.STATUS_PAUSED
+        )
+        return runCatching {
+            downloadManager.query(query)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(android.app.DownloadManager.COLUMN_ID)
+                val uriIdx = cursor.getColumnIndex(android.app.DownloadManager.COLUMN_URI)
+                val titleIdx = cursor.getColumnIndex(android.app.DownloadManager.COLUMN_TITLE)
+                while (cursor.moveToNext()) {
+                    val uriMatch = uriIdx >= 0 && cursor.getString(uriIdx) == url
+                    val titleMatch = titleIdx >= 0 && cursor.getString(titleIdx) == expectedTitle
+                    if ((uriMatch || titleMatch) && idIdx >= 0) {
+                        return@use cursor.getLong(idIdx)
+                    }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
     fun startDownloadUpdate(release: GitHubReleaseInfo) {
+        val current = _uiState.value.update
+        if (current.isDownloading) {
+            _uiState.update { st ->
+                st.copy(
+                    update = st.update.copy(
+                        showUpdateDialog = false,
+                        showDownloadDetailsDialog = true
+                    ),
+                    statusBannerMessage = "Update download already in progress"
+                )
+            }
+            return
+        }
+
         val url = release.apkDownloadUrl?.takeIf { it.isNotBlank() }
         if (url == null) {
             _uiState.update { st ->
@@ -1566,77 +1751,151 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
+
         val context = getApplication<Application>()
-        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as? android.app.DownloadManager
-        if (downloadManager == null) {
-            GitHubUpdateManager.openExternalUrl(context, url)
-            return
-        }
-
-        val safeTag = release.tagName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
-        val fileName = "SwiftTunnel-$safeTag.apk"
-
-        // Clean up any stale partial download with the same name so Android never tries to parse an old file
-        val publicFile = java.io.File(
-            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
-            fileName
-        )
-        runCatching { if (publicFile.exists()) publicFile.delete() }
-        val privateFile = java.io.File(
-            context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS),
-            fileName
-        )
-        runCatching { if (privateFile.exists()) privateFile.delete() }
-
-        val request = android.app.DownloadManager.Request(Uri.parse(url))
-            .setTitle("SwiftTunnel ${release.tagName}")
-            .setDescription("Downloading app update ($fileName)")
-            .setMimeType("application/vnd.android.package-archive")
-            .addRequestHeader("Accept", "application/octet-stream")
-            .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setAllowedOverMetered(true)
-            .setAllowedOverRoaming(true)
-
-        val usedPublicDir = runCatching {
-            request.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
-        }.isSuccess
-
-        val targetPath = if (usedPublicDir) {
-            publicFile.absolutePath
-        } else {
-            runCatching {
-                request.setDestinationInExternalFilesDir(context, android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
+        viewModelScope.launch {
+            // Never download the same update twice if a verified APK already exists on disk
+            val existingValid = withContext(Dispatchers.IO) {
+                GitHubUpdateManager.findCachedValidApk(context, release)
             }
-            privateFile.absolutePath
-        }
+            if (existingValid != null) {
+                val len = existingValid.length()
+                _uiState.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            isDownloading = false,
+                            isUpdateDownloaded = true,
+                            downloadId = -1L,
+                            downloadProgress = 1f,
+                            downloadedBytes = len,
+                            totalBytes = len,
+                            downloadSpeedBytesPerSec = 0L,
+                            downloadEtaSeconds = 0L,
+                            downloadFilePath = existingValid.absolutePath,
+                            downloadErrorMessage = null,
+                            showUpdateDialog = false,
+                            showDownloadDetailsDialog = true,
+                            statusMessage = "Already downloaded — ready to install"
+                        ),
+                        statusBannerMessage = "Update ${release.tagName} already downloaded — tap Install Update"
+                    )
+                }
+                return@launch
+            }
 
-        val id = runCatching { downloadManager.enqueue(request) }.getOrNull() ?: -1L
-        if (id == -1L) {
-            GitHubUpdateManager.openExternalUrl(context, url)
-            return
-        }
+            val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as? android.app.DownloadManager
+            if (downloadManager == null) {
+                GitHubUpdateManager.openExternalUrl(context, url)
+                return@launch
+            }
 
-        _uiState.update { st ->
-            st.copy(
-                update = st.update.copy(
-                    isDownloading = true,
-                    downloadId = id,
-                    downloadProgress = 0.01f,
-                    downloadedBytes = 0L,
-                    totalBytes = release.apkSizeBytes,
-                    downloadSpeedBytesPerSec = 0L,
-                    downloadEtaSeconds = 0L,
-                    downloadFilePath = targetPath,
-                    downloadErrorMessage = null,
-                    showUpdateDialog = false,
-                    showDownloadDetailsDialog = true,
-                    statusMessage = "Downloading update ${release.tagName}..."
-                ),
-                statusBannerMessage = "Downloading update ${release.tagName} in background"
-            )
-        }
+            // Also prevent starting a second DownloadManager task if one is already pending/running
+            val existingJobId = withContext(Dispatchers.IO) {
+                findActiveDownloadId(downloadManager, release)
+            }
+            val fileName = GitHubUpdateManager.safeApkFileName(release.tagName)
+            val appDownloadsDir = GitHubUpdateManager.getAppUpdateDownloadsDir(context)
+                ?: java.io.File(context.filesDir, "Download").apply { mkdirs() }
+            val privateFile = java.io.File(appDownloadsDir, fileName)
 
-        startDownloadPollLoop(downloadManager, id, targetPath)
+            if (existingJobId != null) {
+                _uiState.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            isDownloading = true,
+                            isUpdateDownloaded = false,
+                            downloadId = existingJobId,
+                            downloadFilePath = privateFile.absolutePath,
+                            downloadErrorMessage = null,
+                            showUpdateDialog = false,
+                            showDownloadDetailsDialog = true,
+                            statusMessage = "Downloading update ${release.tagName}..."
+                        ),
+                        statusBannerMessage = "Update ${release.tagName} is already downloading"
+                    )
+                }
+                startDownloadPollLoop(downloadManager, existingJobId, privateFile.absolutePath)
+                return@launch
+            }
+
+            withContext(Dispatchers.IO) {
+                GitHubUpdateManager.pruneOtherUpdateApks(context, fileName)
+                // Remove only invalid/partial leftover of this same version before downloading
+                runCatching { if (privateFile.exists()) privateFile.delete() }
+            }
+
+            val request = android.app.DownloadManager.Request(Uri.parse(url))
+                .setTitle("SwiftTunnel ${release.tagName}")
+                .setDescription("Downloading app update ($fileName)")
+                .setMimeType("application/vnd.android.package-archive")
+                .addRequestHeader("Accept", "application/octet-stream")
+                .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE)
+                .setAllowedOverMetered(true)
+                .setAllowedOverRoaming(true)
+
+            val destConfigured = runCatching {
+                request.setDestinationInExternalFilesDir(
+                    context,
+                    android.os.Environment.DIRECTORY_DOWNLOADS,
+                    fileName
+                )
+            }.isSuccess
+
+            if (!destConfigured) {
+                _uiState.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            isDownloading = false,
+                            downloadErrorMessage = "Storage directory unavailable for update download.",
+                            statusMessage = "Download failed",
+                            showUpdateDialog = false,
+                            showDownloadDetailsDialog = true
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            val targetPath = privateFile.absolutePath
+            val id = runCatching { downloadManager.enqueue(request) }.getOrNull() ?: -1L
+            if (id == -1L) {
+                _uiState.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            isDownloading = false,
+                            downloadErrorMessage = "Could not start system download manager. Check network and retry.",
+                            statusMessage = "Download could not start",
+                            showUpdateDialog = false,
+                            showDownloadDetailsDialog = true
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update { st ->
+                st.copy(
+                    update = st.update.copy(
+                        isDownloading = true,
+                        isUpdateDownloaded = false,
+                        downloadId = id,
+                        downloadProgress = 0.01f,
+                        downloadedBytes = 0L,
+                        totalBytes = release.apkSizeBytes,
+                        downloadSpeedBytesPerSec = 0L,
+                        downloadEtaSeconds = 0L,
+                        downloadFilePath = targetPath,
+                        downloadErrorMessage = null,
+                        showUpdateDialog = false,
+                        showDownloadDetailsDialog = true,
+                        statusMessage = "Downloading update ${release.tagName}..."
+                    ),
+                    statusBannerMessage = "Downloading update ${release.tagName} in background"
+                )
+            }
+
+            startDownloadPollLoop(downloadManager, id, targetPath)
+        }
     }
 
     private var downloadPollJob: Job? = null
@@ -1694,6 +1953,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                                 st.copy(
                                     update = st.update.copy(
                                         isDownloading = false,
+                                        isUpdateDownloaded = true,
                                         downloadProgress = 1f,
                                         downloadedBytes = finalBytes,
                                         totalBytes = finalBytes,
@@ -1701,22 +1961,24 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                                         downloadEtaSeconds = 0L,
                                         downloadFilePath = filePath,
                                         downloadErrorMessage = null,
-                                        statusMessage = "Download complete — ready to install"
+                                        statusMessage = "Downloaded — ready to install"
                                     ),
-                                    statusBannerMessage = "Update downloaded! Tap Install or check Downloads."
+                                    statusBannerMessage = "Update downloaded! Tap Install Update."
                                 )
                             }
                         } else {
                             runCatching { downloadManager.remove(downloadId) }
+                            runCatching { java.io.File(filePath).delete() }
                             _uiState.update { st ->
                                 st.copy(
                                     update = st.update.copy(
                                         isDownloading = false,
+                                        isUpdateDownloaded = false,
                                         downloadId = -1L,
                                         downloadProgress = 0f,
                                         downloadSpeedBytesPerSec = 0L,
                                         downloadEtaSeconds = 0L,
-                                        downloadErrorMessage = "Downloaded file is corrupted or incomplete. Please retry or download manually.",
+                                        downloadErrorMessage = "Downloaded file is corrupted or incomplete. Please retry.",
                                         statusMessage = "Update file verification failed"
                                     ),
                                     statusBannerMessage = "Update file could not be verified — please retry"
@@ -1864,14 +2126,62 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val u = _uiState.value.update
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? android.app.DownloadManager
 
-        // Refuse to tell the user to uninstall — catch signature mismatches upfront so app data stays safe
-        if (!verifyApkSignatureMatchesInstalled(context, u.downloadFilePath)) {
-            val msg = "Update blocked to protect your data: this APK was signed with a different key than your installed app. Rebuild with the same signing key to update in place without uninstalling."
+        val resolvedFile = u.downloadFilePath
+            ?.let { java.io.File(it) }
+            ?.takeIf { it.exists() && it.canRead() }
+            ?: u.availableRelease?.let { GitHubUpdateManager.findCachedValidApk(context, it) }
+
+        if (resolvedFile == null || !GitHubUpdateManager.isValidApkFile(context, resolvedFile, 0L)) {
+            runCatching { resolvedFile?.delete() }
+            val msg = "Update file is missing or corrupted. Tap Retry to download it once."
+            _uiState.update { st ->
+                st.copy(
+                    update = st.update.copy(
+                        isUpdateDownloaded = false,
+                        downloadFilePath = null,
+                        downloadErrorMessage = msg,
+                        statusMessage = "Update file unavailable"
+                    ),
+                    statusBannerMessage = msg
+                )
+            }
+            return
+        }
+
+        // Catch signing key mismatches upfront so existing profiles & settings are never risked
+        if (!verifyApkSignatureMatchesInstalled(context, resolvedFile.absolutePath)) {
+            val msg = "Signing key mismatch with installed build. Ensure this release was built with the same signing key so it updates in place."
             _uiState.update { st ->
                 st.copy(
                     update = st.update.copy(
                         downloadErrorMessage = msg,
-                        statusMessage = "Signing key mismatch — data protected"
+                        statusMessage = "Signing key mismatch"
+                    ),
+                    statusBannerMessage = msg
+                )
+            }
+            return
+        }
+
+        // Android 8+ requires user permission to install APKs from this app
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            val permIntent = android.content.Intent(
+                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val openedSettings = runCatching { context.startActivity(permIntent) }.isSuccess
+            val msg = if (openedSettings) {
+                "Allow 'Install unknown apps' for RSS SwiftTunnel once, then tap Install Update."
+            } else {
+                "Enable 'Install unknown apps' for RSS SwiftTunnel in Settings to install updates."
+            }
+            _uiState.update { st ->
+                st.copy(
+                    update = st.update.copy(
+                        downloadErrorMessage = null,
+                        statusMessage = "Grant 'Install unknown apps' permission"
                     ),
                     statusBannerMessage = msg
                 )
@@ -1880,38 +2190,48 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val contentUri: Uri? = runCatching {
-            if (u.downloadId != -1L && dm != null) {
-                dm.getUriForDownloadedFile(u.downloadId)
-            } else null
+            androidx.core.content.FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                resolvedFile
+            )
         }.getOrNull() ?: runCatching {
-            val path = u.downloadFilePath ?: return@runCatching null
-            val file = java.io.File(path)
-            if (file.exists()) {
-                androidx.core.content.FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    file
-                )
-            } else null
+            if (u.downloadId != -1L && dm != null) dm.getUriForDownloadedFile(u.downloadId) else null
         }.getOrNull()
 
         if (contentUri == null) {
-            openDownloadsFolder()
+            val msg = "Unable to create installer URI for ${resolvedFile.name}."
+            _uiState.update { st ->
+                st.copy(
+                    update = st.update.copy(downloadErrorMessage = msg),
+                    statusBannerMessage = msg
+                )
+            }
             return
         }
 
-        val launched = runCatching {
+        val launchResult = runCatching {
             val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, "application/vnd.android.package-archive")
                 addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(android.content.Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
             }
             context.startActivity(intent)
-        }.isSuccess
+        }
 
-        if (!launched) {
-            openDownloadsFolder()
-        } else {
+        launchResult.onFailure { err ->
+            val msg = "Package installer could not start: ${err.message ?: "unknown error"}"
+            _uiState.update { st ->
+                st.copy(
+                    update = st.update.copy(
+                        downloadErrorMessage = msg,
+                        statusMessage = "Install failed to start"
+                    ),
+                    statusBannerMessage = msg
+                )
+            }
+        }.onSuccess {
             _uiState.update { st ->
                 st.copy(
                     statusBannerMessage = "Installing update in place — your profiles and settings will be preserved."
@@ -1929,7 +2249,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             context.startActivity(intent)
         }.isSuccess
         if (!opened) {
-            _uiState.update { it.copy(statusBannerMessage = "Open your Files app → Downloads to install the update APK") }
+            _uiState.update { it.copy(statusBannerMessage = "Tap Install Update in the app to install the downloaded APK") }
         }
     }
 
@@ -1945,6 +2265,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             st.copy(
                 update = st.update.copy(
                     isDownloading = false,
+                    isUpdateDownloaded = false,
                     downloadId = -1L,
                     downloadErrorMessage = null,
                     showDownloadDetailsDialog = false,
