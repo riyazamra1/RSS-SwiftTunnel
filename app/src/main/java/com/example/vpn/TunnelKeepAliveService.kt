@@ -74,13 +74,6 @@ class TunnelKeepAliveService : Service() {
                 return START_STICKY
             }
             else -> {
-                if (!isAnyVpnConnected(applicationContext)) {
-                    // Android 8+ requires startForeground before stopSelf if started via startForegroundService.
-                    // Immediately remove the notification and stop self so nothing lingers.
-                    cancelAllVpnNotifications(applicationContext)
-                    stopForegroundAndSelf()
-                    return START_NOT_STICKY
-                }
                 val loc = intent?.getStringExtra(EXTRA_LOCATION_TITLE)
                     ?: intent?.getStringExtra(EXTRA_PROFILE_NAME)
                     ?: lastLocationTitle.ifBlank { "VPN" }
@@ -92,6 +85,11 @@ class TunnelKeepAliveService : Service() {
 
                 ensureChannel(this)
                 val notification = buildNotification(this, loc, speed, uptime)
+
+                // A startForegroundService() call must be promoted immediately, even if the
+                // tunnel drops between the caller's connection check and this service callback.
+                // Previously that race returned before startForeground(), which can crash the
+                // process with ForegroundServiceDidNotStartInTimeException on Android 8+.
                 runCatching {
                     val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
@@ -99,8 +97,19 @@ class TunnelKeepAliveService : Service() {
                         0
                     }
                     ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-                }.onFailure {
+                }.onFailure { error ->
+                    Log.e("TunnelKeepAlive", "Unable to promote VPN keep-alive service", error)
                     runCatching { startForeground(NOTIFICATION_ID, notification) }
+                        .onFailure { fallbackError ->
+                            Log.e("TunnelKeepAlive", "Fallback foreground promotion failed", fallbackError)
+                        }
+                }
+
+                // Now it is safe to stop if the tunnel disappeared during service startup.
+                if (!isAnyVpnConnected(applicationContext)) {
+                    cancelAllVpnNotifications(applicationContext)
+                    stopForegroundAndSelf()
+                    return START_NOT_STICKY
                 }
                 return START_STICKY
             }
