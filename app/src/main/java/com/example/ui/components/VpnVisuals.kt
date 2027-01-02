@@ -298,48 +298,53 @@ fun RadialSpeedGauge(
     val targetFraction = (speedMbps / maxMbps).toFloat().coerceIn(0f, 1f)
     val animatedFraction by animateFloatAsState(
         targetValue = targetFraction,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 120f),
-        label = "gaugeFraction"
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 190f),
+        label = "needleFraction"
     )
 
     val trackColor = MaterialTheme.colorScheme.outlineVariant
     val primaryColor = MaterialTheme.colorScheme.primary
     val secondaryColor = MaterialTheme.colorScheme.secondary
     val successColor = SwiftTheme.colors.success
-    val tickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+    val tickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+    val needleColor = if (isTesting) primaryColor else successColor
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        val strokeW = 16.dp.toPx()
-        val diameter = minOf(size.width, size.height) - strokeW - 20.dp.toPx()
+        val strokeW = 13.dp.toPx()
+        val diameter = minOf(size.width, size.height) - strokeW - 24.dp.toPx()
         if (diameter <= 0f) return@Canvas
         val topLeft = Offset((size.width - diameter) / 2f, (size.height - diameter) / 2f + 8.dp.toPx())
         val arcSize = Size(diameter, diameter)
         val center = Offset(topLeft.x + diameter / 2f, topLeft.y + diameter / 2f)
         val radius = diameter / 2f
-
         val startAngle = 145f
         val totalSweep = 250f
 
-        // Tick marks outside track
-        val ticks = 20
-        for (i in 0..ticks) {
-            val frac = i / ticks.toFloat()
-            val angleRad = ((startAngle + totalSweep * frac) * PI / 180.0)
-            val isMajor = i % 5 == 0
-            val outerR = radius + strokeW * 0.65f
-            val innerR = if (isMajor) radius + strokeW * 0.2f else radius + strokeW * 0.4f
-            val startPt = Offset(center.x + (cos(angleRad) * innerR).toFloat(), center.y + (sin(angleRad) * innerR).toFloat())
-            val endPt = Offset(center.x + (cos(angleRad) * outerR).toFloat(), center.y + (sin(angleRad) * outerR).toFloat())
+        // Analog dial ticks: major marks every 25%, minor marks between them.
+        for (i in 0..40) {
+            val fraction = i / 40f
+            val angle = (startAngle + totalSweep * fraction) * PI / 180.0
+            val major = i % 10 == 0
+            val outerR = radius + strokeW * 0.88f
+            val innerR = radius + if (major) strokeW * 0.20f else strokeW * 0.48f
+            val p1 = Offset(
+                center.x + (cos(angle) * innerR).toFloat(),
+                center.y + (sin(angle) * innerR).toFloat()
+            )
+            val p2 = Offset(
+                center.x + (cos(angle) * outerR).toFloat(),
+                center.y + (sin(angle) * outerR).toFloat()
+            )
             drawLine(
-                color = if (frac <= animatedFraction) primaryColor else tickColor,
-                start = startPt,
-                end = endPt,
-                strokeWidth = if (isMajor) 2.5.dp.toPx() else 1.2.dp.toPx(),
+                color = if (fraction <= animatedFraction) primaryColor else tickColor,
+                start = p1,
+                end = p2,
+                strokeWidth = if (major) 2.5.dp.toPx() else 1.15.dp.toPx(),
                 cap = StrokeCap.Round
             )
         }
 
-        // Background track
+        // Full speed scale track and subtle live-value arc.
         drawArc(
             color = trackColor,
             startAngle = startAngle,
@@ -349,48 +354,51 @@ fun RadialSpeedGauge(
             size = arcSize,
             style = Stroke(width = strokeW, cap = StrokeCap.Round)
         )
-
-        // Active sweep arc
-        val activeSweep = totalSweep * animatedFraction
-        if (activeSweep > 1f) {
-            val sweepBrush = Brush.sweepGradient(
-                colorStops = arrayOf(
-                    0.0f to secondaryColor,
-                    0.45f to primaryColor,
-                    0.85f to successColor,
-                    1.0f to successColor
+        if (animatedFraction > 0.002f) {
+            drawArc(
+                brush = Brush.sweepGradient(
+                    colorStops = arrayOf(
+                        0.0f to secondaryColor,
+                        0.48f to primaryColor,
+                        1.0f to successColor
+                    ),
+                    center = center
                 ),
-                center = center
-            )
-            // Soft outer glow
-            drawArc(
-                color = (if (isTesting) primaryColor else successColor).copy(alpha = 0.22f),
                 startAngle = startAngle,
-                sweepAngle = activeSweep,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = strokeW + 10.dp.toPx(), cap = StrokeCap.Round)
-            )
-            drawArc(
-                brush = sweepBrush,
-                startAngle = startAngle,
-                sweepAngle = activeSweep,
+                sweepAngle = totalSweep * animatedFraction,
                 useCenter = false,
                 topLeft = topLeft,
                 size = arcSize,
                 style = Stroke(width = strokeW, cap = StrokeCap.Round)
             )
-
-            // Tip indicator dot
-            val tipRad = (startAngle + activeSweep) * PI / 180.0
-            val tipCenter = Offset(
-                center.x + (cos(tipRad) * radius).toFloat(),
-                center.y + (sin(tipRad) * radius).toFloat()
-            )
-            drawCircle(color = Color.White, radius = 5.5.dp.toPx(), center = tipCenter)
-            drawCircle(color = primaryColor, radius = 3.dp.toPx(), center = tipCenter)
         }
+
+        // Physical-style needle with a counterweight and central pivot.
+        val needleAngle = (startAngle + totalSweep * animatedFraction) * PI / 180.0
+        val needleTip = Offset(
+            center.x + (cos(needleAngle) * radius * 0.78f).toFloat(),
+            center.y + (sin(needleAngle) * radius * 0.78f).toFloat()
+        )
+        val tail = Offset(
+            center.x - (cos(needleAngle) * radius * 0.16f).toFloat(),
+            center.y - (sin(needleAngle) * radius * 0.16f).toFloat()
+        )
+        drawLine(
+            color = needleColor.copy(alpha = 0.20f),
+            start = center,
+            end = needleTip,
+            strokeWidth = 8.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = needleColor,
+            start = tail,
+            end = needleTip,
+            strokeWidth = 3.6.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawCircle(color = needleColor, radius = 7.dp.toPx(), center = center)
+        drawCircle(color = Color.White, radius = 3.dp.toPx(), center = center)
     }
 }
 
